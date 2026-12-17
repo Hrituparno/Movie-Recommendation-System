@@ -1,0 +1,58 @@
+# One command: docker compose up --build
+#   redis   - cache, idempotency keys, profile store, event stream
+#   seed    - writes deterministic sample interactions (skipped if present)
+#   api     - FastAPI on :8000
+#   worker  - consumes the Redis event stream, updates profiles, invalidates cache
+x-app: &app
+  build: .
+  image: movie-recsys:latest
+  environment: &app-env
+    RECSYS_REDIS_URL: redis://redis:6379/0
+    RECSYS_RATINGS_PATH: /app/var/ratings.csv
+    RECSYS_EMBEDDED_WORKER: "false"
+    RECSYS_CACHE_TTL_SECONDS: ${RECSYS_CACHE_TTL_SECONDS:-60}
+    RECSYS_RANKER_TIMEOUT_MS: ${RECSYS_RANKER_TIMEOUT_MS:-50}
+  volumes:
+    - recsys-data:/app/var
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["6379:6379"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  seed:
+    <<: *app
+    command: ["python", "-m", "scripts.seed"]
+    restart: "no"
+
+  api:
+    <<: *app
+    ports: ["8000:8000"]
+    depends_on:
+      redis: { condition: service_healthy }
+      seed: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/v1/health').status==200 else 1)"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 10s
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "recsys.events.worker"]
+    depends_on:
+      redis: { condition: service_healthy }
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  recsys-data:
+  redis-data:
