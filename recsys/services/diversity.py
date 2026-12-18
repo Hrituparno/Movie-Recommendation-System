@@ -46,14 +46,14 @@ def _franchise_groups(catalog: Catalog, rows: np.ndarray, title_sim: np.ndarray)
                 union(keys[k], i)
             else:
                 keys[k] = i
-    # "toy story" vs "toy story of terror": a multi-word key that prefixes another
-    klist = list(keys)
-    for a in klist:
-        if len(a.split()) < 2:
-            continue
-        for b in klist:
-            if b != a and b.startswith(a + " "):
-                union(keys[a], keys[b])
+    # "toy story" vs "toy story of terror": a multi-word key that prefixes another.
+    # Look up each key's multi-word prefixes instead of comparing all pairs.
+    for key, i in keys.items():
+        words = key.split()
+        for n_words in range(2, len(words)):
+            j = keys.get(" ".join(words[:n_words]))
+            if j is not None:
+                union(j, i)
     a, b = np.nonzero(np.triu(title_sim >= DUP_THRESHOLD, k=1))
     for i, j in zip(a, b):
         union(int(i), int(j))
@@ -81,34 +81,28 @@ def mmr_rerank(
     sim = np.maximum(content_sim, title_sim)
     groups = _franchise_groups(catalog, rows, title_sim)
 
+    n = len(items)
+    group_ids = np.unique(np.asarray(groups), return_inverse=True)[1]
+    per_group = np.zeros(group_ids.max() + 1, dtype=np.int64)
+    available = np.ones(n, dtype=bool)
+    max_sim = np.zeros(n)
     selected: list[int] = []
-    remaining = set(range(len(items)))
-    per_group: dict[int, int] = {}
-    max_sim = np.zeros(len(items))
 
-    while remaining and len(selected) < k:
-        last_group = groups[selected[-1]] if selected else None
-        pick = None
-        for relax in (False, True):
-            best, best_val = None, -np.inf
-            for i in remaining:
-                g = groups[i]
-                if g == last_group:
-                    continue
-                if not relax and per_group.get(g, 0) >= max_per_franchise:
-                    continue
-                val = lambda_ * rel[i] - (1 - lambda_) * max_sim[i]
-                if val > best_val:
-                    best, best_val = i, val
-            if best is not None:
-                pick = best
-                break
-        if pick is None:  # only same-franchise items remain right after one another
+    while available.any() and len(selected) < k:
+        value = lambda_ * rel - (1 - lambda_) * max_sim
+        not_after_same = available.copy()
+        if selected:
+            not_after_same &= group_ids != group_ids[selected[-1]]
+        strict = not_after_same & (per_group[group_ids] < max_per_franchise)
+        # rule 2 (cap) relaxes only when nothing else fits; rule 1 never does
+        pool = strict if strict.any() else not_after_same
+        if not pool.any():  # only same-franchise items remain right after one another
             break
+        pick = int(np.argmax(np.where(pool, value, -np.inf)))
         selected.append(pick)
-        remaining.discard(pick)
-        per_group[groups[pick]] = per_group.get(groups[pick], 0) + 1
-        max_sim = np.maximum(max_sim, sim[pick])
+        available[pick] = False
+        per_group[group_ids[pick]] += 1
+        np.maximum(max_sim, sim[pick], out=max_sim)
 
     out = []
     for pos, i in enumerate(selected):

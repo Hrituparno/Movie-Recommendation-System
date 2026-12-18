@@ -29,6 +29,21 @@ def clean_title(title: str) -> str:
     return re.sub("[^a-zA-Z0-9 ]", "", title)
 
 
+_ARTICLE_TAIL_RE = re.compile(r"^(.*?), (The|A|An|Les|La|Le|L'|Il|Das|Der|Die|El)(\s*\(.*\))?$")
+
+
+def display_title(title: str, with_year: bool = False) -> str:
+    """``Dark Knight, The (2008)`` -> ``The Dark Knight`` (MovieLens moves
+    leading articles to the end of titles)."""
+    year = extract_year(title)
+    t = _YEAR_RE.sub("", title.strip()).strip()
+    m = _ARTICLE_TAIL_RE.match(t)
+    if m:
+        art = m.group(2)
+        t = f"{art}{'' if art.endswith(chr(39)) else ' '}{m.group(1)}{m.group(3) or ''}"
+    return f"{t} ({year})" if with_year and year else t
+
+
 def extract_year(title: str) -> int | None:
     m = _YEAR_RE.search(title.strip())
     return int(m.group(1)) if m else None

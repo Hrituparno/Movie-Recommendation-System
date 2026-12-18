@@ -98,6 +98,7 @@
   .video iframe { width: 100%; height: 100%; border: 0; display: block; }
   .dlg-body { padding: 18px; }
 
+  body.readonly .stars button, body.readonly [data-act="love"], body.readonly [data-act="skip"], body.readonly #saveGenres { opacity: .4; }
   .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--panel-2); border: 1px solid var(--accent); padding: 9px 16px; border-radius: 999px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 10; }
   .toast.show { opacity: 1; }
 
@@ -124,7 +125,10 @@
         <h2>Who's watching</h2>
         <div class="row">
           <div class="grow"><b id="who">—</b><div class="muted" id="whoNote"></div></div>
-          <button class="btn sm" id="resetBtn" title="Start over as a brand-new user">New guest</button>
+          <span class="row">
+            <button class="btn sm" id="backBtn" hidden>My profile</button>
+            <button class="btn sm" id="resetBtn" title="Start over as a brand-new user">New guest</button>
+          </span>
         </div>
         <div style="margin-top:10px">
           <label class="muted" for="userPick">Or explore as an existing MovieLens user</label>
@@ -219,16 +223,57 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch {} },
 };
 
-let userId = store.get("recsys.user") || ("guest-" + uuid().slice(0, 8));
-store.set("recsys.user", userId);
+// "me" = this browser's guest (id + write token issued by the server);
+// userId = whose recommendations are on screen (me, or a read-only MovieLens user)
+let me = { id: store.get("recsys.user"), token: store.get("recsys.token") };
+let userId = me.id || "";
 let health = null;
 let chosenGenres = new Set();
 const detailCache = new Map();
 
+class ApiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  const headers = { "content-type": "application/json" };
+  if (opts.method && opts.method !== "GET" && me.token) headers["X-Guest-Token"] = me.token;
+  const r = await fetch(path, { ...opts, headers });
+  if (!r.ok) {
+    let detail = r.statusText;
+    try { detail = (await r.json()).detail || detail; } catch {}
+    throw new ApiError(r.status, `${r.status} ${detail}`);
+  }
   return r.json();
+}
+function isReadOnly() { return userId !== me.id; }
+
+async function newGuest() {
+  const g = await api("/v1/guests", { method: "POST" });
+  me = { id: g.user_id, token: g.token };
+  store.set("recsys.user", me.id); store.set("recsys.token", me.token);
+  return me;
+}
+async function ensureGuest() {
+  if (!me.id || !me.token || !me.id.startsWith("guest-")) await newGuest();
+}
+
+// write as this browser's guest; if the server no longer knows our token
+// (it restarted with a new signing secret), get a fresh guest and retry once
+async function write(path, opts) {
+  try { return await api(path, opts); }
+  catch (e) {
+    if (e.status !== 403) throw e;
+    const old = me.id;
+    await newGuest();
+    if (userId === old) { userId = me.id; setWho(); }
+    toast("The server restarted, so you have a fresh guest profile");
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    if (body && body.user_id) body.user_id = me.id;
+    return api(path.replace(encodeURIComponent(old), encodeURIComponent(me.id)), { ...opts, body: body ? JSON.stringify(body) : opts.body });
+  }
+}
+function explainError(e) {
+  if (e.status === 429) return "Too many actions at once, please wait a moment";
+  if (e.status === 403) return "This profile is read-only";
+  return "Couldn't save that, please try again";
 }
 
 function toast(msg) {
@@ -266,8 +311,12 @@ async function loadHealth() {
 
 // ------------------------------------------------------------------ user
 function setWho() {
-  $("#who").textContent = userId;
-  $("#whoNote").textContent = userId.startsWith("guest-") ? "Your guest id is kept in this browser." : "MovieLens user (history from the dataset).";
+  $("#who").textContent = isReadOnly() ? `MovieLens user ${userId}` : userId;
+  $("#whoNote").textContent = isReadOnly()
+    ? "Read-only: you're viewing a real MovieLens user's picks. Switch back to rate."
+    : "Your guest id is kept in this browser.";
+  $("#backBtn").hidden = !isReadOnly();
+  document.body.classList.toggle("readonly", isReadOnly());
 }
 async function loadProfile() {
   const p = await api(`/v1/users/${encodeURIComponent(userId)}/profile`);
@@ -297,13 +346,23 @@ async function loadDemoUsers() {
 
 // ------------------------------------------------------------------ events
 async function sendEvent(movieId, type, rating) {
-  const body = { event_id: uuid(), user_id: userId, movie_id: movieId, event_type: type };
+  if (isReadOnly()) {
+    if (type !== "click") toast("Read-only profile: tap “My profile” to rate as yourself");
+    return false;
+  }
+  const body = { event_id: uuid(), user_id: me.id, movie_id: movieId, event_type: type };
   if (type === "rating") body.rating = rating;
-  await api("/v1/events", { method: "POST", body: JSON.stringify(body) });
-  if (type === "click") return;  // interest signal only; no visible change
+  try {
+    await write("/v1/events", { method: "POST", body: JSON.stringify(body) });
+  } catch (e) {
+    if (type !== "click") toast(explainError(e));
+    return false;
+  }
+  if (type === "click") return true;  // interest signal only; no visible change
   toast(type === "rating" ? `Rated ${rating}★, updating picks…` : "Got it, fewer like that");
   // the worker applies events asynchronously; give it a moment
   setTimeout(() => { loadRecs(); loadProfile(); }, 450);
+  return true;
 }
 
 // ------------------------------------------------------------------ search
@@ -319,10 +378,10 @@ $("#q").addEventListener("input", (e) => {
         <div class="t">${esc(fullTitle(m.title))}</div>
         <div class="muted">${esc(m.genres.join(" · ") || "—")}</div>
         <div class="row" style="margin-top:6px; justify-content:space-between">
-          <span class="stars" aria-label="Rate">${[1,2,3,4,5].map(n => `<button data-rate="${n}" title="${n} star${n>1?"s":""}">★</button>`).join("")}</span>
+          <span class="stars" aria-label="Rate">${[1,2,3,4,5].map(n => `<button data-rate="${n}" title="${n} star${n>1?"s":""}" aria-label="Rate ${esc(fullTitle(m.title))} ${n} out of 5">★</button>`).join("")}</span>
           <span class="row">
-            <button class="btn sm" data-act="trailer">▶</button>
-            <button class="btn sm" data-act="skip" title="Not interested">✕</button>
+            <button class="btn sm" data-act="trailer" aria-label="Watch the trailer for ${esc(fullTitle(m.title))}">▶</button>
+            <button class="btn sm" data-act="skip" title="Not interested" aria-label="Not interested in ${esc(fullTitle(m.title))}">✕</button>
           </span>
         </div>
       </div>`).join("") : `<div class="muted">No matches.</div>`;
@@ -332,10 +391,18 @@ $("#results").addEventListener("click", (e) => {
   const row = e.target.closest(".result"); if (!row) return;
   const id = +row.dataset.id;
   const rate = e.target.closest("[data-rate]");
-  if (rate) { sendEvent(id, "rating", +rate.dataset.rate); row.style.opacity = .5; return; }
+  if (rate) {
+    const n = +rate.dataset.rate;
+    sendEvent(id, "rating", n).then(ok => {
+      if (!ok) return;
+      row.style.opacity = .55;
+      row.querySelectorAll("[data-rate]").forEach(b => { b.style.color = +b.dataset.rate <= n ? "var(--accent)" : ""; });
+    });
+    return;
+  }
   const act = e.target.closest("[data-act]")?.dataset.act;
   if (act === "trailer") openTrailer(id, row.querySelector(".t").textContent);
-  if (act === "skip") { sendEvent(id, "skip"); row.remove(); }
+  if (act === "skip") sendEvent(id, "skip").then(ok => { if (ok) row.remove(); });
 });
 
 // ------------------------------------------------------------------ recs
@@ -370,8 +437,8 @@ async function loadRecs() {
         ${bars ? `<details class="why"><summary>Why this? score ${it.score.toFixed(2)}</summary>${bars}</details>` : ""}
         <div class="actions">
           <button class="btn sm" data-act="trailer">▶ Trailer</button>
-          <button class="btn sm" data-act="love" title="Seen it and loved it (5★)">♥</button>
-          <button class="btn sm" data-act="skip" title="Not interested">✕</button>
+          <button class="btn sm" data-act="love" title="Seen it and loved it (5★)" aria-label="Loved ${esc(fullTitle(it.title))}, rate 5 stars">♥</button>
+          <button class="btn sm" data-act="skip" title="Not interested" aria-label="Not interested in ${esc(fullTitle(it.title))}">✕</button>
         </div>
       </div>
     </article>`;
@@ -400,7 +467,7 @@ $("#recs").addEventListener("click", (e) => {
   const id = +card.dataset.id;
   if (act === "trailer") openTrailer(id, card.dataset.title);
   if (act === "love") sendEvent(id, "rating", 5);
-  if (act === "skip") { card.style.opacity = .35; sendEvent(id, "skip"); }
+  if (act === "skip") sendEvent(id, "skip").then(ok => { if (ok) card.style.opacity = .35; });
 });
 
 // ------------------------------------------------------------------ trailer
@@ -439,12 +506,18 @@ $("#dlg").addEventListener("click", (e) => { if (e.target === $("#dlg")) $("#dlg
 // ------------------------------------------------------------------ wiring
 $("#saveGenres").addEventListener("click", async () => {
   if (!chosenGenres.size) { toast("Pick at least one genre"); return; }
-  await api(`/v1/users/${encodeURIComponent(userId)}/preferences`, { method: "PUT", body: JSON.stringify({ genres: [...chosenGenres] }) });
+  if (isReadOnly()) { toast("Read-only profile: tap “My profile” first"); return; }
+  try {
+    await write(`/v1/users/${encodeURIComponent(me.id)}/preferences`, { method: "PUT", body: JSON.stringify({ genres: [...chosenGenres] }) });
+  } catch (e) { toast(explainError(e)); return; }
   toast("Genres saved"); loadRecs();
 });
-$("#resetBtn").addEventListener("click", () => {
-  userId = "guest-" + uuid().slice(0, 8); store.set("recsys.user", userId);
-  $("#userPick").value = ""; setWho(); loadProfile(); loadRecs(); toast("Fresh start: brand-new user");
+$("#resetBtn").addEventListener("click", async () => {
+  try { await newGuest(); } catch (e) { toast(explainError(e)); return; }
+  userId = me.id; $("#userPick").value = ""; setWho(); loadProfile(); loadRecs(); toast("Fresh start: brand-new user");
+});
+$("#backBtn").addEventListener("click", () => {
+  userId = me.id; $("#userPick").value = ""; setWho(); loadProfile(); loadRecs();
 });
 $("#userPick").addEventListener("change", (e) => {
   if (!e.target.value) return;
@@ -455,9 +528,11 @@ $("#refresh").addEventListener("click", loadRecs);
 $("#hintLink").addEventListener("click", (e) => { e.preventDefault(); $("#q").scrollIntoView({ behavior: "smooth", block: "center" }); $("#q").focus({ preventScroll: true }); });
 
 (async function init() {
-  setWho();
   await loadHealth();
   if (!health) return;
+  try { await ensureGuest(); } catch (e) { toast(explainError(e)); }
+  userId = me.id || "";
+  setWho();
   await Promise.all([loadGenres(), loadDemoUsers()]);
   await Promise.all([loadProfile(), loadRecs()]);
 })();

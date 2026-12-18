@@ -1,9 +1,17 @@
-"""Async serving layer: cache, ranker timeout budget, graceful fallback."""
+"""Async serving layer: cache, pipeline time budget, backpressure, fallback.
+
+All CPU-bound work (candidate generation, ranking, diversity, cold start) runs
+in a bounded thread pool so the event loop keeps serving other requests. The
+whole compute path shares one time budget. When every worker is busy (for
+example with requests that already blew their budget and are still finishing),
+new requests skip the queue and get cached trending immediately.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -41,7 +49,11 @@ class RecommendationService:
         self.cache = cache
         self.profiles = profiles
         self.settings = settings
-        self.executor = executor or ThreadPoolExecutor(max_workers=4, thread_name_prefix="ranker")
+        workers = settings.pipeline_workers
+        self.executor = executor or ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pipeline")
+        # one slot per worker; a slot is released when the job really finishes,
+        # not when the request stops waiting for it
+        self._slots = threading.BoundedSemaphore(workers)
 
     async def warm_trending(self) -> None:
         """Publish per-genre trending lists to the cache for the fallback path."""
@@ -84,38 +96,36 @@ class RecommendationService:
             lat.update(cache_hit=True, total_ms=_ms(t0))
             return Served(user_id, Source(cached["source"]), items, lat)
 
-        loop = asyncio.get_running_loop()
         source: Source
-        t2 = time.perf_counter()
-        try:
-            if self.rec.is_cold_start(profile):
-                items = self.rec.cold_start(profile, limit, genre)
-                source = Source.COLD_START
-            else:
-                t1 = time.perf_counter()
-                cands = self.rec.generate_candidates(profile, genre)
-                lat["candidate_ms"] = _ms(t1)
-                lat["candidates"] = len(cands)
-                t2 = time.perf_counter()
-                fut = loop.run_in_executor(self.executor, self.rec.rank, profile, cands, limit)
-                items = await asyncio.wait_for(fut, timeout=self.settings.ranker_timeout_ms / 1000.0)
-                lat["rank_ms"] = _ms(t2)
-                source = Source.PERSONALIZED
-                if len(items) < limit:
-                    have = {i.movie_id for i in items} | profile.seen | profile.skipped
-                    for m in self.rec.trending.top(genre, have, limit - len(items)):
-                        items.append(ScoredItem(m, 0.0, {"trending_fill": 1.0}))
-                    items = enforce_no_consecutive(items, self.rec.catalog)
-        except TimeoutError:
-            lat["timed_out"] = True
-            lat["rank_ms"] = _ms(t2)
+        t1 = time.perf_counter()
+        if not self._slots.acquire(blocking=False):
+            lat["busy"] = True
             items = await self._fallback(profile, limit, genre)
             source = Source.FALLBACK_TRENDING
-        except Exception as exc:  # never 500 on the read path
-            log.exception("recommendation pipeline failed")
-            lat["error"] = type(exc).__name__
-            items = await self._fallback(profile, limit, genre)
-            source = Source.FALLBACK_TRENDING
+        else:
+            fut = self.executor.submit(self.rec.recommend, profile, limit, genre)
+            # released when the job ends or is cancelled before starting, never earlier
+            fut.add_done_callback(lambda _f: self._slots.release())
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.wrap_future(fut), timeout=self.settings.pipeline_timeout_ms / 1000.0
+                )
+                items, source = result.items, result.source
+                for name in ("candidate_ms", "rank_ms"):
+                    if name in result.timings_ms:
+                        lat[name] = result.timings_ms[name]
+                if result.candidates is not None:
+                    lat["candidates"] = result.candidates
+            except TimeoutError:
+                lat["timed_out"] = True
+                lat["pipeline_ms"] = _ms(t1)
+                items = await self._fallback(profile, limit, genre)
+                source = Source.FALLBACK_TRENDING
+            except Exception as exc:  # never 500 on the read path
+                log.exception("recommendation pipeline failed")
+                lat["error"] = type(exc).__name__
+                items = await self._fallback(profile, limit, genre)
+                source = Source.FALLBACK_TRENDING
 
         if key is not None and source is not Source.FALLBACK_TRENDING:
             try:

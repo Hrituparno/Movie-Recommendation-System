@@ -10,6 +10,7 @@ near-duplicate detection in the diversity stage and for cold-item similarity.
 
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,10 +18,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.preprocessing import normalize
 
-from recsys.data.loader import clean_title, extract_year, franchise_key, load_movies
+from recsys.data.loader import clean_title, display_title, extract_year, franchise_key, load_movies
 
 GENRE_WEIGHT = 0.85
 DECADE_WEIGHT = 0.15
@@ -47,6 +48,11 @@ class Catalog:
         self._genre_vec.fit(genre_docs)
         self._title_vec = TfidfVectorizer(ngram_range=(1, 2), min_df=1)
         self._title_vec.fit(self._df["clean_title"].str.lower())
+        # character trigrams for search: tolerate typos and missing spaces
+        self._search_vec = TfidfVectorizer(
+            analyzer="char_wb", ngram_range=(3, 3), min_df=2, sublinear_tf=True, dtype=np.float32
+        )
+        self._search_vec.fit(self._search_docs(self._df))
         self._rebuild()
 
     # ------------------------------------------------------------------ build
@@ -82,6 +88,12 @@ class Catalog:
         self.title_tfidf: sparse.csr_matrix = normalize(
             self._title_vec.transform(df["clean_title"].str.lower())
         ).tocsr()
+        # column-major so a query only touches the postings of its own n-grams
+        self._search_csc: sparse.csc_matrix = self._search_vec.transform(self._search_docs(df)).tocsc()
+        self._title_csc: sparse.csc_matrix = self.title_tfidf.tocsc()
+        self._exact: dict[str, list[int]] = {}
+        for i, key in enumerate(self._search_docs(df)):
+            self._exact.setdefault(key, []).append(i)
         self.years = np.array(
             [np.nan if (y is None or pd.isna(y)) else float(y) for y in years], dtype=np.float32
         )
@@ -107,21 +119,49 @@ class Catalog:
             franchise=str(self.franchises[i]),
         )
 
+    @staticmethod
+    def _search_docs(df: pd.DataFrame) -> list[str]:
+        # "Dark Knight, The (2008)" is indexed as "the dark knight"
+        return [Catalog._norm_query(display_title(t)) for t in df["title"]]
+
+    @staticmethod
+    def _norm_query(text: str) -> str:
+        return re.sub(r"\s+", " ", clean_title(text).lower()).strip()
+
     def search(self, query: str, k: int = 10, popularity: np.ndarray | None = None) -> list[int]:
-        """Title search (the notebook's ``search_by_title``): TF-IDF cosine over
-        cleaned titles, lightly boosted by popularity so well-known films win ties."""
-        q = clean_title(query).lower().strip()
-        if not q:
+        """Title search, tolerant of typos and missing spaces.
+
+        Blends word TF-IDF (the notebook's original ``search_by_title``) with
+        character-trigram TF-IDF, then boosts well-known titles and exact
+        matches. Queries made only of stop words ("the", "of a") return nothing.
+        """
+        q = self._norm_query(query)
+        if len(q.replace(" ", "")) < 2:
             return []
-        vec = self._title_vec.transform([q])
-        if vec.nnz == 0:
+        content_words = [w for w in q.split() if w not in ENGLISH_STOP_WORDS]
+        exact_rows = self._exact.get(q, [])
+        if not content_words and not exact_rows:
             return []
-        sim = (self.title_tfidf @ vec.T).toarray().ravel()
+        n = len(self.movie_ids)
+
+        def score(matrix: sparse.csc_matrix, qvec: sparse.csr_matrix) -> np.ndarray:
+            out = np.zeros(n, dtype=np.float32)
+            if qvec.nnz:
+                out += np.asarray(matrix[:, qvec.indices] @ qvec.data).ravel()
+            return out
+
+        word = score(self._title_csc, self._title_vec.transform([q]).tocsr())
+        char = score(self._search_csc, self._search_vec.transform([" ".join(content_words) or q]).tocsr())
+        sim = word * 0.5 + char * 0.5
+        sim = np.where(char < 0.2, sim * 0.5, sim)  # weak character overlap = noise
+        if exact_rows:
+            sim[exact_rows] += 1.0
         if popularity is not None and len(popularity) and popularity.max() > 0:
-            n = min(len(popularity), len(sim))
-            boost = np.zeros_like(sim)
-            boost[:n] = np.log1p(popularity[:n]) / np.log1p(popularity.max())
-            sim = np.where(sim > 0, sim * (0.85 + 0.15 * boost), 0.0)
+            m = min(len(popularity), n)
+            boost = np.zeros(n, dtype=np.float32)
+            boost[:m] = np.log1p(popularity[:m]) / np.log1p(popularity.max())
+            sim *= 0.6 + 0.4 * boost
+        sim[sim < 0.12] = 0.0
         k = min(k, int((sim > 0).sum()))
         if k == 0:
             return []

@@ -28,6 +28,7 @@ class InteractionIndex:
         neighbours_per_item: int = 100,
         trending_half_life_days: float = 30.0,
         rating_prior_strength: float = 20.0,
+        rating_uncertainty: float = 1.0,
         history_seed_items: int = 30,
         reference_time: float | None = None,
     ):
@@ -47,11 +48,19 @@ class InteractionIndex:
         rated = np.bincount(df["row"], weights=df["rating"].notna().astype(float), minlength=n_items)
         self.global_mean = float(df["rating"].mean()) if df["rating"].notna().any() else 3.5
         m = rating_prior_strength
+        # Bayesian mean (shrunk towards the global mean), minus an uncertainty term
+        # that fades with evidence: u / sqrt(n + 1) stars. A title with no ratings
+        # sits at global mean - u, below any well-rated title, so "unknown" never
+        # beats "known good"; heavily rated titles are scored on their mean.
+        self.rating_uncertainty = rating_uncertainty
         bayes = (rating_sum + m * self.global_mean) / (rated + m)
+        lower = bayes - rating_uncertainty / np.sqrt(rated + 1.0)
         self.popularity = counts
         self.rating_count = rated.astype(np.float32)
-        # Bayesian-shrunk mean mapped to [0, 1]: cold items sit at the global mean.
-        self.rating_confidence = ((bayes - 0.5) / 4.5).clip(0, 1).astype(np.float32)
+        self.rating_confidence = ((lower - 0.5) / 4.5).clip(0, 1).astype(np.float32)
+        # rows with at least one interaction: the personalised content route only
+        # searches these (cold items have their own slots in the generator)
+        self.active_rows = np.flatnonzero(counts > 0)
 
         # --- time-decayed trending -----------------------------------------
         lam = math.log(2) / (trending_half_life_days * SECONDS_PER_DAY)
@@ -136,7 +145,8 @@ class InteractionIndex:
         pad = n_items - cur
         self.popularity = np.concatenate([self.popularity, np.zeros(pad, np.float32)])
         self.rating_count = np.concatenate([self.rating_count, np.zeros(pad, np.float32)])
-        default_conf = np.float32(max(0.0, min(1.0, (self.global_mean - 0.5) / 4.5)))
+        lower = self.global_mean - self.rating_uncertainty
+        default_conf = np.float32(max(0.0, min(1.0, (lower - 0.5) / 4.5)))
         self.rating_confidence = np.concatenate(
             [self.rating_confidence, np.full(pad, default_conf, np.float32)]
         )

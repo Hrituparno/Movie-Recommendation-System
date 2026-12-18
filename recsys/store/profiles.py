@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Protocol
 
@@ -52,25 +53,36 @@ class ProfileStore(Protocol):
 
 
 class MemoryProfileStore:
-    def __init__(self) -> None:
-        self._data: dict[str, str] = {}
+    """Keeps the ``max_profiles`` most recently written users (LRU)."""
+
+    def __init__(self, max_profiles: int = 5000) -> None:
+        self._data: OrderedDict[str, str] = OrderedDict()
         self._lock = asyncio.Lock()
+        self.max_profiles = max_profiles
 
     async def get(self, user_id: str) -> UserProfile:
         return from_json(user_id, self._data.get(user_id))
 
     async def update(self, user_id: str, fn: Callable[[UserProfile], None]) -> UserProfile:
         async with self._lock:
-            p = from_json(user_id, self._data.get(user_id))
+            p = from_json(user_id, self._data.pop(user_id, None))
             fn(p)
             self._data[user_id] = to_json(p)
+            while len(self._data) > self.max_profiles:
+                self._data.popitem(last=False)
             return p
+
+    def __len__(self) -> int:
+        return len(self._data)
 
 
 class RedisProfileStore:
-    def __init__(self, client: Redis, prefix: str = "recsys:profile:"):
+    """Profiles expire ``ttl_seconds`` after their last write (default 30 days)."""
+
+    def __init__(self, client: Redis, prefix: str = "recsys:profile:", ttl_seconds: int = 30 * 86400):
         self.r = client
         self.p = prefix
+        self.ttl = ttl_seconds
 
     async def get(self, user_id: str) -> UserProfile:
         return from_json(user_id, await self.r.get(self.p + user_id))
@@ -78,5 +90,5 @@ class RedisProfileStore:
     async def update(self, user_id: str, fn: Callable[[UserProfile], None]) -> UserProfile:
         p = from_json(user_id, await self.r.get(self.p + user_id))
         fn(p)
-        await self.r.set(self.p + user_id, to_json(p))
+        await self.r.set(self.p + user_id, to_json(p), ex=self.ttl)
         return p

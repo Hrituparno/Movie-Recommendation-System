@@ -9,13 +9,15 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path as FsPath
 
-from fastapi import FastAPI, HTTPException, Path, Query, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import FileResponse
 
+from recsys.api.guards import TOKEN_HEADER, GuestTokens, RateLimiter, client_ip, retry_after
 from recsys.api.schemas import (
     ID_PATTERN,
     EventAck,
     EventIn,
+    GuestOut,
     HealthOut,
     LatencyInfo,
     MovieDetailOut,
@@ -47,6 +49,38 @@ def create_app(
         return build_container(s, build_recommender(s))
 
     factory = container_factory or default_factory
+    guests = GuestTokens(settings.guest_secret)
+    limiters = {
+        "read": RateLimiter(settings.rate_limit_reads_per_min),
+        "write": RateLimiter(settings.rate_limit_writes_per_min),
+        "guest": RateLimiter(settings.rate_limit_guests_per_min, burst=3),
+    }
+
+    def rate_limited(kind: str) -> Callable[[Request], None]:
+        limiter = limiters[kind]
+
+        def check(request: Request) -> None:
+            wait = limiter.hit(f"{kind}:{client_ip(request, settings.trust_proxy)}")
+            if wait > 0:
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    "rate limit exceeded",
+                    headers={"Retry-After": retry_after(wait)},
+                )
+
+        return check
+
+    reads = [Depends(rate_limited("read"))]
+    writes = [Depends(rate_limited("write"))]
+
+    def require_writer(request: Request, user_id: str) -> None:
+        """In demo mode only a server-issued guest may change its own profile."""
+        if settings.demo_mode and not guests.verify(user_id, request.headers.get(TOKEN_HEADER)):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "read-only profile: writes need a guest id from POST /v1/guests "
+                f"and its {TOKEN_HEADER} header",
+            )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -78,6 +112,7 @@ def create_app(
         "/v1/recommendations/{user_id}",
         response_model=RecommendationsOut,
         response_model_exclude_none=True,
+        dependencies=reads,
     )
     async def recommendations(
         request: Request,
@@ -121,12 +156,15 @@ def create_app(
         response_model=EventAck,
         status_code=status.HTTP_202_ACCEPTED,
         responses={200: {"model": EventAck, "description": "duplicate event_id, ignored"}},
+        dependencies=writes,
     )
     async def ingest_event(event: EventIn, request: Request, response: Response) -> EventAck:
         c = ctr(request)
+        require_writer(request, event.user_id)
         if event.movie_id not in c.recommender.catalog:
             raise HTTPException(422, f"unknown movie_id {event.movie_id}")
-        idem_key = f"idem:{event.event_id}"
+        # scoped per user: one client cannot claim another user's event ids
+        idem_key = f"idem:{event.user_id}:{event.event_id}"
         try:
             first = await c.cache.set_if_absent(idem_key, c.settings.idempotency_ttl_seconds)
         except Exception:
@@ -138,17 +176,34 @@ def create_app(
             return EventAck(event_id=event.event_id, status="duplicate")
         try:
             await c.queue.publish(event.model_dump(mode="json"))
+        except asyncio.QueueFull:
+            await c.cache.delete(idem_key)
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS, "event queue full", headers={"Retry-After": "2"}
+            ) from None
         except Exception:
             await c.cache.delete(idem_key)  # let the client retry
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "event queue unavailable") from None
         return EventAck(event_id=event.event_id, status="accepted")
 
-    @app.put("/v1/users/{user_id}/preferences", response_model=PreferencesOut)
+    @app.post(
+        "/v1/guests",
+        response_model=GuestOut,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(rate_limited("guest"))],
+    )
+    async def new_guest() -> GuestOut:
+        """Issue a guest id and the token that authorises writes to it."""
+        user_id, token = guests.new_guest()
+        return GuestOut(user_id=user_id, token=token)
+
+    @app.put("/v1/users/{user_id}/preferences", response_model=PreferencesOut, dependencies=writes)
     async def set_preferences(
         body: PreferencesIn, request: Request, user_id: str = Path(..., pattern=ID_PATTERN)
     ) -> PreferencesOut:
         """Onboarding genres used to blend cold-start recommendations."""
         c = ctr(request)
+        require_writer(request, user_id)
         cat = c.recommender.catalog
         canon = [cat.canonical_genre(g) for g in body.genres]
         valid = list(dict.fromkeys(g for g in canon if g))
@@ -175,17 +230,17 @@ def create_app(
     async def genres(request: Request) -> list[str]:
         return ctr(request).recommender.catalog.genre_list
 
-    @app.get("/v1/movies/search", response_model=list[MovieOut])
+    @app.get("/v1/movies/search", response_model=list[MovieOut], dependencies=reads)
     async def search_movies(
         request: Request,
         q: str = Query(..., min_length=1, max_length=100),
         limit: int = Query(8, ge=1, le=25),
     ) -> list[MovieOut]:
         c = ctr(request)
-        ids = c.recommender.catalog.search(q, limit, c.recommender.index.popularity)
+        ids = await asyncio.to_thread(c.recommender.catalog.search, q, limit, c.recommender.index.popularity)
         return [movie_out(c, m) for m in ids]
 
-    @app.get("/v1/movies/{movie_id}", response_model=MovieDetailOut)
+    @app.get("/v1/movies/{movie_id}", response_model=MovieDetailOut, dependencies=reads)
     async def movie_detail(request: Request, movie_id: int = Path(..., ge=1)) -> MovieDetailOut:
         c = ctr(request)
         if movie_id not in c.recommender.catalog:
@@ -194,7 +249,7 @@ def create_app(
         trailer = TrailerOut(**{k: v for k, v in info.as_dict().items() if k != "movie_id"})
         return MovieDetailOut(**movie_out(c, movie_id).model_dump(), trailer=trailer)
 
-    @app.get("/v1/users/{user_id}/profile", response_model=UserProfileOut)
+    @app.get("/v1/users/{user_id}/profile", response_model=UserProfileOut, dependencies=reads)
     async def user_profile(request: Request, user_id: str = Path(..., pattern=ID_PATTERN)) -> UserProfileOut:
         c = ctr(request)
         p = await c.service.profile(user_id)
@@ -226,6 +281,7 @@ def create_app(
             "users_indexed": len(c.recommender.index.base_profiles),
             "data_source": c.recommender.data_source,
             "trailers": "tmdb" if c.trailers.tmdb_enabled else "youtube_search",
+            "demo_mode": settings.demo_mode,
         }
         if c.redis is None:
             redis_state = "not_configured"

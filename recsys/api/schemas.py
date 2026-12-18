@@ -106,3 +106,8 @@ class UserProfileOut(BaseModel):
     recent_likes: list[MovieOut]
     seen_count: int
     skipped_count: int
+
+
+class GuestOut(BaseModel):
+    user_id: str
+    token: str

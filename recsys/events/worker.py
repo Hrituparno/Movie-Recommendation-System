@@ -37,6 +37,7 @@ async def run(settings: Settings, stop: asyncio.Event | None = None) -> None:
         global_mean_rating=float(mean) if mean is not None else 3.5,
         positive_threshold=settings.positive_rating_threshold,
         dedupe_ttl_seconds=settings.idempotency_ttl_seconds,
+        max_items_per_user=settings.max_items_per_user,
     )
     queue = RedisStreamQueue(redis, settings.events_stream, settings.events_group)
     log.info("worker consuming %s as %s/%s", settings.events_stream, settings.events_group, queue.consumer)

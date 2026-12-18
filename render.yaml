@@ -14,6 +14,16 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
+      # Public demo protections: guest-only writes, client IP from Render's proxy
+      - key: RECSYS_DEMO_MODE
+        value: "true"
+      - key: RECSYS_TRUST_PROXY
+        value: "true"
+      - key: RECSYS_GUEST_SECRET
+        generateValue: true
+      # the free plan has a fraction of a CPU; 50 ms would send most requests to fallback
+      - key: RECSYS_PIPELINE_TIMEOUT_MS
+        value: "400"
       # Optional: TMDB key for embedded trailers + posters. Set it in the dashboard.
       - key: RECSYS_TMDB_API_KEY
         sync: false

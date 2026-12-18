@@ -28,6 +28,7 @@ class EventProcessor:
         global_mean_rating: float = 3.5,
         positive_threshold: float = 4.0,
         dedupe_ttl_seconds: int = 24 * 3600,
+        max_items_per_user: int = 2000,
     ):
         self.catalog = catalog
         self.profiles = profiles
@@ -35,12 +36,14 @@ class EventProcessor:
         self.global_mean = global_mean_rating
         self.positive_threshold = positive_threshold
         self.dedupe_ttl = dedupe_ttl_seconds
+        self.max_items = max_items_per_user
         self.processed = 0
         self.duplicates = 0
 
     async def handle(self, event: dict[str, Any]) -> None:
         # second line of idempotency: the queue is at-least-once
-        if not await self.cache.set_if_absent(f"processed:{event['event_id']}", self.dedupe_ttl):
+        key = f"processed:{event['user_id']}:{event['event_id']}"
+        if not await self.cache.set_if_absent(key, self.dedupe_ttl):
             self.duplicates += 1
             return
         user_id = str(event["user_id"])
@@ -50,6 +53,10 @@ class EventProcessor:
         genres = self.catalog.meta(movie_id).genres if movie_id in self.catalog else ()
 
         def apply(p: UserProfile) -> None:
+            # bound per-user state: past the cap, new titles still shape genre
+            # affinity but are no longer recorded as seen/skipped
+            room = len(p.seen) + len(p.skipped) < self.max_items
+
             def bump(delta: float) -> None:
                 if not genres:
                     return
@@ -64,16 +71,19 @@ class EventProcessor:
                 del p.recent_positive[:-MAX_RECENT]
 
             if etype is EventType.VIEW:
-                p.seen.add(movie_id)
+                if room:
+                    p.seen.add(movie_id)
                 add_positive()
                 bump(VIEW_AFFINITY)
             elif etype is EventType.CLICK:
                 bump(CLICK_AFFINITY)
             elif etype is EventType.SKIP:
-                p.skipped.add(movie_id)
+                if room:
+                    p.skipped.add(movie_id)
                 bump(SKIP_AFFINITY)
             elif etype is EventType.RATING:
-                p.seen.add(movie_id)
+                if room:
+                    p.seen.add(movie_id)
                 r = float(rating)
                 bump(r - self.global_mean)
                 if r >= self.positive_threshold:

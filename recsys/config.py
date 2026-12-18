@@ -55,6 +55,17 @@ class Settings:
     # Run the event consumer inside the API process. Defaults to on when no
     # Redis URL is set (in-process queue); docker-compose runs a separate worker.
     embedded_worker: bool = True
+    # Public demo protections. demo_mode: profile writes only for server-issued
+    # guest ids (POST /v1/guests) carrying their X-Guest-Token; dataset users are
+    # read-only. guest_secret signs tokens (empty -> random per process).
+    demo_mode: bool = False
+    guest_secret: str = ""
+    trust_proxy: bool = False  # take the client IP from X-Forwarded-For
+    rate_limit_reads_per_min: int = 300  # 0 disables
+    rate_limit_writes_per_min: int = 60
+    rate_limit_guests_per_min: int = 10
+    max_profiles: int = 5000  # in-memory profile store keeps the most recent N users
+    max_items_per_user: int = 2000  # cap on a user's seen + skipped titles from events
     cache_ttl_seconds: int = 60
     idempotency_ttl_seconds: int = 24 * 3600
 
@@ -62,13 +73,18 @@ class Settings:
     candidate_pool_size: int = 100
     content_candidate_share: float = 0.3  # share of the pool reserved for content route
     history_seed_items: int = 30  # most-recent positive items used as CG seeds
-    ranker_timeout_ms: float = 50.0
+    # Budget for the whole compute path (candidates + ranking + diversity, or the
+    # cold-start blend). Past it the request is served from cached trending.
+    # Free hosting tiers have a fraction of a CPU: raise it there (render.yaml).
+    pipeline_timeout_ms: float = 50.0
+    pipeline_workers: int = 4
     weights: RankerWeights = field(default_factory=RankerWeights)
     mmr_lambda: float = 0.75
     max_per_franchise: int = 2
     recency_half_life_years: float = 15.0
     trending_half_life_days: float = 30.0
     rating_prior_strength: float = 20.0
+    rating_uncertainty: float = 1.0  # stars subtracted at 0 ratings, fading as 1/sqrt(n+1)
     cold_start_genre_weight: float = 0.6
     positive_rating_threshold: float = 4.0
 
@@ -104,4 +120,7 @@ class Settings:
             genre_affinity=float(_env("W_GENRE_AFFINITY", str(defaults.weights.genre_affinity))),
         )
         kwargs["weights"] = w
+        # backwards-compatible name from v2.0
+        if "pipeline_timeout_ms" not in kwargs and os.environ.get("RECSYS_RANKER_TIMEOUT_MS"):
+            kwargs["pipeline_timeout_ms"] = float(os.environ["RECSYS_RANKER_TIMEOUT_MS"])
         return cls(**kwargs)  # type: ignore[arg-type]
