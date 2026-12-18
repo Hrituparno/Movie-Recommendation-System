@@ -32,7 +32,10 @@ class Container:
     async def close(self) -> None:
         self.service.executor.shutdown(wait=False, cancel_futures=True)
         if self.redis is not None:
-            await self.redis.aclose()
+            try:
+                await self.redis.aclose()
+            except Exception:  # already broken connection
+                pass
 
 
 def build_container(settings: Settings, recommender: Recommender, redis: Redis | None = None) -> Container:
@@ -46,7 +49,9 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
     if redis is not None:
         cache = RedisCache(redis)
         profiles = RedisProfileStore(redis)
-        queue = RedisStreamQueue(redis, settings.events_stream, settings.events_group)
+        queue = RedisStreamQueue(
+            redis, settings.events_stream, settings.events_group, maxlen=settings.events_stream_maxlen
+        )
     else:
         cache = MemoryCache()
         profiles = MemoryProfileStore(settings.max_profiles)

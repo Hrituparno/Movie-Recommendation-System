@@ -14,3 +14,4 @@ data/*.tmp
 eval/results*.json
 .ipynb_checkpoints/
 data/links.csv
+artifacts/

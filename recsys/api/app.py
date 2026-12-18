@@ -7,12 +7,23 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path as FsPath
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 
-from recsys.api.guards import TOKEN_HEADER, GuestTokens, RateLimiter, client_ip, retry_after
+from recsys.api.guards import (
+    PAGE_CSP,
+    SECURITY_HEADERS,
+    TOKEN_HEADER,
+    GuestTokens,
+    RateLimiter,
+    client_ip,
+    retry_after,
+    shared_secret,
+)
+from recsys.api.metrics import Metrics
 from recsys.api.schemas import (
     ID_PATTERN,
     EventAck,
@@ -30,7 +41,7 @@ from recsys.api.schemas import (
     UserProfileOut,
 )
 from recsys.bootstrap import build_recommender
-from recsys.cache import version_key
+from recsys.cache import VERSION_TTL_SECONDS, version_key
 from recsys.config import Settings
 from recsys.container import Container, build_container
 from recsys.events.queue import InProcessQueue
@@ -50,6 +61,7 @@ def create_app(
 
     factory = container_factory or default_factory
     guests = GuestTokens(settings.guest_secret)
+    metrics = Metrics()
     limiters = {
         "read": RateLimiter(settings.rate_limit_reads_per_min),
         "write": RateLimiter(settings.rate_limit_writes_per_min),
@@ -62,6 +74,7 @@ def create_app(
         def check(request: Request) -> None:
             wait = limiter.hit(f"{kind}:{client_ip(request, settings.trust_proxy)}")
             if wait > 0:
+                metrics.inc("recsys_rate_limited_total", "Requests refused with 429", kind=kind)
                 raise HTTPException(
                     status.HTTP_429_TOO_MANY_REQUESTS,
                     "rate limit exceeded",
@@ -85,7 +98,22 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         c = factory(settings)
+        if c.redis is not None:
+            try:
+                await asyncio.wait_for(c.redis.ping(), 3.0)
+            except Exception:
+                # Unreachable at start (wrong URL, Redis not up): run in-memory
+                # rather than refusing every write, and say so in /v1/health.
+                log.error("Redis unreachable at start; falling back to in-memory backends")
+                await c.close()
+                c = build_container(replace(settings, redis_url=""), c.recommender)
+                app.state.redis_fallback = True
         app.state.container = c
+        if c.redis is not None and not guests.configured:
+            try:
+                guests.use_secret(await shared_secret(c.redis))
+            except Exception:
+                log.exception("could not read the shared guest secret; tokens reset on restart")
         try:
             await c.service.warm_trending()
         except Exception:
@@ -103,7 +131,17 @@ def create_app(
                 await asyncio.wait([task], timeout=2)
             await c.close()
 
-    app = FastAPI(title="Movie Recommendation Service", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(title="Movie Recommendation Service", version="2.1.0", lifespan=lifespan)
+    app.state.metrics = metrics
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):  # noqa: ANN001, ANN202
+        response = await call_next(request)
+        for k, v in SECURITY_HEADERS.items():
+            response.headers.setdefault(k, v)
+        if request.url.path == "/":
+            response.headers["Content-Security-Policy"] = PAGE_CSP
+        return response
 
     def ctr(request: Request) -> Container:
         return request.app.state.container
@@ -130,6 +168,17 @@ def create_app(
                 )
             genre = canon
         served = await c.service.recommend(user_id, limit, genre)
+        lat = served.latency
+        metrics.inc("recsys_recommendations_total", "Recommendation responses", source=served.source.value)
+        metrics.observe_latency(float(lat.get("total_ms", 0.0)))
+        for flag, name, help_text in (
+            ("cache_hit", "recsys_cache_hits_total", "Recommendation cache hits"),
+            ("timed_out", "recsys_pipeline_timeouts_total", "Pipeline runs past the time budget"),
+            ("busy", "recsys_pipeline_busy_total", "Requests shed because all pipeline workers were busy"),
+            ("error", "recsys_pipeline_errors_total", "Pipeline exceptions served as fallback"),
+        ):
+            if lat.get(flag):
+                metrics.inc(name, help_text)
         cat = c.recommender.catalog
         items = []
         for it in served.items:
@@ -173,6 +222,7 @@ def create_app(
             ) from None
         if not first:
             response.status_code = status.HTTP_200_OK
+            metrics.inc("recsys_events_total", "Ingested events", status="duplicate")
             return EventAck(event_id=event.event_id, status="duplicate")
         try:
             await c.queue.publish(event.model_dump(mode="json"))
@@ -184,6 +234,7 @@ def create_app(
         except Exception:
             await c.cache.delete(idem_key)  # let the client retry
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "event queue unavailable") from None
+        metrics.inc("recsys_events_total", "Ingested events", status="accepted", type=event.event_type.value)
         return EventAck(event_id=event.event_id, status="accepted")
 
     @app.post(
@@ -214,8 +265,12 @@ def create_app(
         def apply(p):  # type: ignore[no-untyped-def]
             p.onboarding_genres = valid
 
-        await c.profiles.update(user_id, apply)
-        await c.cache.incr(version_key(user_id))
+        try:
+            await c.profiles.update(user_id, apply)
+        except Exception:
+            log.exception("profile store write failed")
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "profile store unavailable") from None
+        await c.cache.incr(version_key(user_id), ttl=VERSION_TTL_SECONDS)
         return PreferencesOut(user_id=user_id, genres=valid, ignored=ignored)
 
     def movie_out(c: Container, movie_id: int) -> MovieOut:
@@ -284,7 +339,11 @@ def create_app(
             "demo_mode": settings.demo_mode,
         }
         if c.redis is None:
-            redis_state = "not_configured"
+            redis_state = (
+                "unreachable_at_start"
+                if getattr(request.app.state, "redis_fallback", False)
+                else "not_configured"
+            )
         else:
             try:
                 redis_state = "ok" if await asyncio.wait_for(c.redis.ping(), 1.0) else "down"
@@ -295,9 +354,31 @@ def create_app(
         except Exception:
             depth = -1
         queue = {"backend": c.queue.backend, "depth": depth, "processed": c.processor.processed}
-        ok = bool(store["ok"]) and redis_state != "down"
-        if not ok:
+        # Only a broken model makes the instance unhealthy. A Redis outage is
+        # "degraded": recommendations still work (fallbacks, base profiles), and
+        # a 503 here would make the host restart an instance that can serve.
+        if not store["ok"]:
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return HealthOut(status="ok" if ok else "degraded", store=store, redis=redis_state, queue=queue)
+        state = "ok" if store["ok"] and redis_state != "down" else "degraded"
+        return HealthOut(status=state, store=store, redis=redis_state, queue=queue)
+
+    @app.get("/metrics", response_class=PlainTextResponse, include_in_schema=False)
+    async def metrics_endpoint(request: Request) -> PlainTextResponse:
+        c = ctr(request)
+        try:
+            depth = float(await c.queue.depth())
+        except Exception:
+            depth = -1.0
+        gauges = {
+            "recsys_event_queue_depth": ("Events waiting to be processed", depth),
+            "recsys_events_processed": ("Events applied by this process's worker", c.processor.processed),
+            "recsys_pipeline_workers_busy": (
+                "Pipeline worker slots in use",
+                c.settings.pipeline_workers - c.service.free_slots(),
+            ),
+        }
+        if hasattr(c.profiles, "__len__"):
+            gauges["recsys_profiles_in_memory"] = ("Online user profiles held in memory", len(c.profiles))
+        return PlainTextResponse(metrics.render(gauges), media_type="text/plain; version=0.0.4")
 
     return app

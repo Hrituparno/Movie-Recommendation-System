@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest -q
+
+  eval:
+    name: Offline eval on MovieLens (real data)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Download MovieLens latest-small (not redistributed in the repo)
+        run: python -m scripts.fetch_movielens --no-model
+      - name: Evaluate and compare with eval/baseline.json
+        run: |
+          python -m eval.run_eval --ratings data/ratings.csv --json eval-results.json \
+            --baseline eval/baseline.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: eval-results.json
+
+  docker:
+    name: Docker image builds and serves
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t movie-recsys:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name app -p 8000:8000 -e RECSYS_SYNTHETIC_USERS=300 movie-recsys:ci
+          for i in $(seq 1 60); do curl -fsS localhost:8000/v1/health && break; sleep 2; done
+          curl -fsS "localhost:8000/v1/recommendations/1?limit=5" | python3 -c \
+            "import json,sys; d=json.load(sys.stdin); assert len(d['items'])==5, d; print(d['source'])"
+          curl -fsS localhost:8000/ | grep -q "Movie"
+      - if: failure()
+        run: docker logs app

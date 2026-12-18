@@ -1,11 +1,14 @@
 # Movie Recommendation Service
 
+[![CI](https://github.com/Hrituparno/Movie-Recommendation-System/actions/workflows/ci.yml/badge.svg)](https://github.com/Hrituparno/Movie-Recommendation-System/actions/workflows/ci.yml)
+
 A two-stage movie recommender with real-time event ingestion, Redis caching, graceful
 degradation and a reproducible offline evaluation harness. It is built on the
 [MovieLens 25M](https://grouplens.org/datasets/movielens/) catalog (62,423 titles).
 
-**Live demo:** https://movie-recommendation-system-dl7j.onrender.com It runs on Render's free tier, so the first
-visit after a quiet spell takes about a minute while the server wakes up.
+**Live demo:** https://movie-recommendation-system-dl7j.onrender.com. It runs on Render's
+free tier, so the first visit after a quiet spell waits while the server wakes up (see
+"Keeping it awake" below).
 
 The project began as a notebook (kept in [`notebooks/`](notebooks/)). The notebook ran
 TF-IDF title/genre search plus a "users who liked this also liked" score for a single
@@ -102,8 +105,9 @@ consumes the event stream.
 ### Local
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate   # CI and Render use Python 3.12
 pip install -r requirements-dev.txt
+python -m scripts.build_model    # optional: prebuild the model for ~1 s starts
 uvicorn --factory recsys.api.app:create_app --reload          # in-memory mode, no Redis needed
 # with Redis and a separate worker:
 export RECSYS_REDIS_URL=redis://localhost:6379/0 RECSYS_EMBEDDED_WORKER=false
@@ -112,6 +116,11 @@ python -m recsys.events.worker
 ```
 
 All settings are environment variables; see [`.env.example`](.env.example).
+
+Dependencies are pinned. `requirements.txt` and `requirements-dev.txt` are generated from
+the `*.in` files; to upgrade, edit the `.in` file and run
+`uv pip compile requirements.in --python-version 3.12 -o requirements.txt`, then run the
+tests.
 
 ---
 
@@ -139,14 +148,45 @@ trailer info), `GET /v1/users/{id}/profile`, `GET /v1/genres`, `GET /v1/demo/use
 
 ### Deploying (Render, free)
 
-`render.yaml` describes one free web service. The build runs
-`python -m scripts.fetch_movielens`, which downloads the **MovieLens latest-small**
-ratings (100k ratings, 610 users) and `links.csv` from GroupLens. They're fetched
-during the build, not committed, because the MovieLens licence doesn't allow
-redistribution. If the download fails, the service falls back to synthetic data, and
-`/v1/health` → `store.data_source` says which dataset is live. To enable embedded
-trailers and posters, get a free API key at themoviedb.org and set
-`RECSYS_TMDB_API_KEY` in the Render dashboard (never commit it).
+`render.yaml` describes a free web service and a free Key Value (Redis) instance in the
+same region.
+
+- **Build:** `python -m scripts.fetch_movielens` downloads the **MovieLens latest-small**
+  ratings (100k ratings, 610 users) and `links.csv` from GroupLens. They're fetched
+  during the build, not committed, because the MovieLens licence doesn't allow
+  redistribution. The same step then prebuilds the model into `artifacts/model.pkl`.
+  At start, the server loads that file if its fingerprint (data files, model
+  settings, library versions) still matches; otherwise it rebuilds in memory. If the
+  download fails, the service uses synthetic data, and `/v1/health` →
+  `store.data_source` says which dataset is live.
+- **Redis:** keeps guest profiles, caches, the event stream and the guest-token signing
+  secret across restarts. The secret is created inside Redis on first start, so it never
+  appears in config. Eviction is `volatile-lru`: only keys with a TTL can be evicted. If
+  Redis is unreachable at start, the app runs in memory and `/v1/health` reports
+  `redis: unreachable_at_start`. If Redis drops later, health turns `degraded` with a
+  200: reads keep working, and writes return 503.
+- **Trailers:** to embed trailers and posters, get a free API key at themoviedb.org and
+  set `RECSYS_TMDB_API_KEY` in the Render dashboard (never commit it).
+
+### Keeping it awake (optional)
+
+`.github/workflows/keepalive.yml` pings `/v1/health` every 10 minutes from 08:30 to
+23:30 IST. It is off until you add a repository variable `KEEPALIVE_URL` (Settings →
+Secrets and variables → Actions → Variables) holding the site's address. Render's free
+plan gives 750 instance-hours a month, **shared by every free service in the workspace**.
+This schedule uses about 465 of them, so leave it off if other free services need the
+hours.
+
+### CI
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request:
+
+- ruff lint and format check, then the full test suite (Python 3.12);
+- the offline eval on real MovieLens latest-small data, with results in the run summary
+  and as an artifact. If `eval/baseline.json` exists, a drop of more than 5% in
+  Recall@20 or NDCG@10 fails the build. Save a good run's `eval-results.json` there to
+  turn the check on;
+- a Docker build and smoke test of the image.
 
 ## Data
 
@@ -241,8 +281,28 @@ Stores onboarding genres for cold-start users: `{"genres": ["Sci-Fi", "Animation
 ### `GET /v1/health`
 
 Reports the catalog/index status, data source, trailer mode, demo mode, Redis
-`ok | down | not_configured`, and the queue backend and depth. Returns `503` when Redis is
-configured but unreachable.
+(`ok | down | not_configured | unreachable_at_start`), and the queue backend and depth.
+It returns `503` only when the model itself is broken. A Redis outage reports
+`"status": "degraded"` with a 200, because the instance can still serve.
+
+### `GET /metrics`
+
+Prometheus text format. Exposes:
+
+- counters for responses by `source`, cache hits, pipeline timeouts, `busy` sheds,
+  pipeline errors, events by status and type, and 429s by limiter;
+- a latency histogram for `GET /v1/recommendations`;
+- gauges for queue depth, busy pipeline workers and in-memory profiles.
+
+A rising `recsys_recommendations_total{source="fallback_trending"}` is the first sign of
+an undersized CPU or a too-tight `RECSYS_PIPELINE_TIMEOUT_MS`.
+
+### Security headers
+
+Every response carries `X-Content-Type-Options`, `Referrer-Policy` and
+`Permissions-Policy`. The demo page also gets a Content-Security-Policy that allows only
+itself, YouTube-nocookie embeds and TMDB images. The page can still be framed, so a
+portfolio site can embed it.
 
 ### Abuse limits
 
@@ -297,7 +357,7 @@ three hard rules:
 ## Tests
 
 ```bash
-pytest -q          # 72 tests, ~20 s
+pytest -q          # 81 tests, ~40 s
 ruff check .
 ```
 
@@ -314,6 +374,10 @@ in-process queue, and fakeredis with Redis Streams. Coverage includes:
 - a ranker forced past the budget → `fallback_trending`, genre-matched, served from the
   cached trending lists, never a 500, and fallbacks not cached; the event loop keeps
   serving while a slow pipeline runs; a saturated pool answers instantly with `busy`
+- prebuilt model round trip, stale and corrupt artifacts rebuilt, Redis outage mid-run
+  (degraded health, reads served, clean 503 on writes), unreachable Redis at start
+  (in-memory fallback), guest tokens valid across a restart via Redis, `/metrics`,
+  security headers, eval baseline check
 - demo-mode guest tokens (forged, stolen and dataset-user writes rejected), per-user
   event ids, 429 rate limiting, LRU profile cap and per-user item cap
 - unrated titles scoring below rated ones, typo-tolerant search (`toystory`, `avengrs`)
@@ -376,11 +440,20 @@ known + 50 cold-start users, `limit=10`, 2-core sandbox. **Replace with your own
 | warm | 1050 | 100% | 1.04 | 1.27 | 1.77 | 0.29 | 0.36 |
 <!-- LATENCY_TABLE_END -->
 
+On Render's free plan the CPU is a fraction of a core. Measured live on 18 Dec 2026,
+before the Phase 1 and 2 changes: uncached requests took 125–300 ms, and waking from
+sleep took about 80 s (about 30 s to start Python, about 40 s to build the model). The
+prebuilt model removes most of the second part. Re-measure after a deploy with
+`python -m eval.benchmark_latency --url https://movie-recommendation-system-dl7j.onrender.com`;
+it waits out 429s instead of counting them.
+
 ---
 
 ## Known limitations / next steps
 
-- The offline index (co-occurrence, trending) is built at process start. Online events
+- The free Key Value plan has no disk persistence: if Render restarts the Redis instance
+  itself, guest profiles are lost (the dataset and model are not affected).
+- The offline index (co-occurrence, trending) is built at deploy time. Online events
   update user profiles but not item-item statistics. Rebuild periodically or move
   to an incremental co-occurrence store.
 - One worker per stream is assumed for profile read-modify-write. To scale out,

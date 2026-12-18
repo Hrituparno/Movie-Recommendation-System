@@ -75,7 +75,7 @@ class RecommendationsOut(BaseModel):
 class HealthOut(BaseModel):
     status: Literal["ok", "degraded"]
     store: dict[str, object]
-    redis: Literal["ok", "down", "not_configured"]
+    redis: Literal["ok", "down", "not_configured", "unreachable_at_start"]
     queue: dict[str, object]
 
 

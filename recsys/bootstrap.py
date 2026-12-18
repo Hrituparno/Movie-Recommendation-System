@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import pickle
+import platform
+import time
+from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import scipy
+import sklearn
 
 from recsys.config import Settings
 from recsys.data.loader import load_movies, load_ratings
@@ -47,11 +56,98 @@ def build_index(settings: Settings, catalog: Catalog, interactions: pd.DataFrame
     )
 
 
-def build_recommender(settings: Settings, interactions: pd.DataFrame | None = None) -> Recommender:
+# Settings that change what the offline model contains. Anything else (ranker
+# weights, timeouts, limits) is read fresh at start and never invalidates it.
+MODEL_SETTINGS = (
+    "positive_rating_threshold",
+    "trending_half_life_days",
+    "rating_prior_strength",
+    "rating_uncertainty",
+    "history_seed_items",
+    "max_users",
+    "synthetic_if_missing",
+    "synthetic_users",
+    "synthetic_seed",
+)
+MODEL_FORMAT = 1
+
+
+def _file_digest(path: Path) -> str:
+    if not path.exists():
+        return "missing"
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def model_fingerprint(settings: Settings) -> str:
+    """Changes whenever the data, the model-shaping settings or the library
+    versions change, so a stale artifact is never loaded."""
+    parts = {
+        "format": MODEL_FORMAT,
+        "movies": _file_digest(settings.movies_path),
+        "ratings": _file_digest(settings.ratings_path),
+        "settings": {k: str(getattr(settings, k)) for k in MODEL_SETTINGS},
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+        "sklearn": sklearn.__version__,
+        "pandas": pd.__version__,
+    }
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def _build(settings: Settings, interactions: pd.DataFrame | None) -> tuple[Catalog, InteractionIndex, str]:
     movies = load_movies(settings.movies_path)
     catalog = Catalog(movies)
     if interactions is None:
         interactions = load_interactions(settings, movies)
-    rec = Recommender(catalog, build_index(settings, catalog, interactions), settings)
-    rec.data_source = interactions.attrs.get("source", "custom")
+    index = build_index(settings, catalog, interactions)
+    return catalog, index, interactions.attrs.get("source", "custom")
+
+
+def save_model(settings: Settings, path: Path | None = None) -> Path:
+    """Build the catalog + index and write them with their fingerprint."""
+    path = path or settings.model_path
+    catalog, index, source = _build(settings, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    payload = {
+        "fingerprint": model_fingerprint(settings),
+        "catalog": catalog,
+        "index": index,
+        "data_source": source,
+    }
+    with tmp.open("wb") as f:
+        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp.replace(path)
+    return path
+
+
+def _load_model(settings: Settings) -> tuple[Catalog, InteractionIndex, str] | None:
+    path = settings.model_path
+    if not path.exists():
+        return None
+    t0 = time.perf_counter()
+    try:
+        with path.open("rb") as f:
+            # trusted input: written by save_model during this deployment's own build
+            payload = pickle.load(f)  # noqa: S301
+    except Exception:
+        log.exception("could not read %s; rebuilding", path)
+        return None
+    if payload.get("fingerprint") != model_fingerprint(settings):
+        log.warning("%s is stale (data, settings or library versions changed); rebuilding", path)
+        return None
+    log.info("loaded prebuilt model from %s in %.1fs", path, time.perf_counter() - t0)
+    return payload["catalog"], payload["index"], payload["data_source"]
+
+
+def build_recommender(settings: Settings, interactions: pd.DataFrame | None = None) -> Recommender:
+    loaded = _load_model(settings) if interactions is None else None
+    catalog, index, source = loaded or _build(settings, interactions)
+    rec = Recommender(catalog, index, settings)
+    rec.data_source = source
     return rec

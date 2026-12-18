@@ -31,3 +31,20 @@ def test_time_split_holds_out_most_recent():
     assert train["timestamp"][train.user_id == "u"].max() < test["timestamp"].min()
     assert "short" not in set(test["user_id"])  # too few interactions to split
     assert set(train[train.user_id == "short"]["movie_id"]) == {1, 2}
+
+
+def test_baseline_check(tmp_path):
+    import json
+
+    from eval.run_eval import check_baseline
+
+    run = {"data": "d", "holdout": 5, "results": {"A": {"recall@20": 0.30, "ndcg@10": 0.20}}}
+    base = tmp_path / "baseline.json"
+    assert check_baseline(run, base, 0.05) == []  # no baseline yet -> nothing to fail
+    base.write_text(json.dumps({**run, "results": {"A": {"recall@20": 0.31, "ndcg@10": 0.20}}}))
+    assert check_baseline(run, base, 0.05) == []  # 3% drop is within 5%
+    base.write_text(json.dumps({**run, "results": {"A": {"recall@20": 0.40, "ndcg@10": 0.20}}}))
+    failures = check_baseline(run, base, 0.05)
+    assert len(failures) == 1 and "recall@20" in failures[0]
+    base.write_text(json.dumps({**run, "data": "other"}))
+    assert check_baseline(run, base, 0.05) == []  # different data -> skipped
