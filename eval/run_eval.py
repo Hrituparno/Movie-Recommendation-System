@@ -109,6 +109,18 @@ def main(argv: list[str] | None = None) -> dict:
                     break
         return out
 
+    def als_only(profile) -> list[int]:
+        fold = index.fold_in
+        rows = [catalog.index[m] for m in profile.recent_positive[-settings.history_seed_items :]]
+        if fold is None or not rows:
+            return popularity(profile)
+        w = 0.9 ** np.arange(len(rows) - 1, -1, -1)
+        active = index.active_rows
+        scores = fold.v[active] @ fold.user_vector(rows, w)
+        order = active[np.argsort(-scores)]
+        seen = {catalog.index[m] for m in profile.seen if m in catalog.index}
+        return [int(catalog.movie_ids[r]) for r in order if r not in seen][:k_list]
+
     def candidates_only(profile) -> list[int]:
         if rec.is_cold_start(profile):
             return [i.movie_id for i in rec.cold_start(profile, k_list, None)]
@@ -121,6 +133,7 @@ def main(argv: list[str] | None = None) -> dict:
 
     strategies = {
         "Popularity baseline": popularity,
+        "ALS only": als_only,
         "Candidate generator only": candidates_only,
         "Two-stage + diversity re-rank": full_pipeline,
     }

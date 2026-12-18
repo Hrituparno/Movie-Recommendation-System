@@ -33,7 +33,8 @@ tested service.
                          │      ▼                                                                          │
                          │  STAGE 1  candidate_generator  (~2 ms)                                          │
                          │    • co-occurrence: Σ top-K item-item cosine neighbours of recent positives     │
-                         │    • content: user embedding · item embeddings (genre TF-IDF + decade)          │
+                         │    • ALS: user vector folded in from recent positives · learned item factors    │
+                         │    • content: user embedding · item embeddings (genres + era [+ tags/plots])    │
                          │    • cold items: newly added, zero-interaction titles via content similarity    │
                          │    • excludes seen / skipped; optional genre filter  ──► 100 candidates         │
                          │      ▼                                                                          │
@@ -165,8 +166,14 @@ same region.
   Redis is unreachable at start, the app runs in memory and `/v1/health` reports
   `redis: unreachable_at_start`. If Redis drops later, health turns `degraded` with a
   200: reads keep working, and writes return 503.
-- **Trailers:** to embed trailers and posters, get a free API key at themoviedb.org and
-  set `RECSYS_TMDB_API_KEY` in the Render dashboard (never commit it).
+- **TMDB (optional):** set `RECSYS_TMDB_API_KEY` in the Render dashboard (a free key
+  from themoviedb.org; never commit it). The build then runs `scripts.fetch_tmdb` for
+  every MovieLens title and writes `data/tmdb.csv`, which holds the film series
+  (collection), plot overview, poster and official YouTube trailer for each title. With
+  that file present, trailers play inside the page and posters show without any TMDB
+  call at request time. Collections join the franchise rules, and overviews can feed the
+  content embedding. The fetch adds a few minutes to each build; without a key it is
+  skipped.
 
 ### Keeping it awake (optional)
 
@@ -179,13 +186,14 @@ hours.
 
 ### CI
 
-`.github/workflows/ci.yml` runs on every push to `main` and every pull request:
+`.github/workflows/ci.yml` runs on every push to `main`, `feat/**` and `fix/**`, and on
+every pull request:
 
 - ruff lint and format check, then the full test suite (Python 3.12);
-- the offline eval on real MovieLens latest-small data, with results in the run summary
-  and as an artifact. If `eval/baseline.json` exists, a drop of more than 5% in
-  Recall@20 or NDCG@10 fails the build. Save a good run's `eval-results.json` there to
-  turn the check on;
+- the offline eval **and the tuning search** on real MovieLens latest-small data, with
+  the result tables (and any errors) in the run's public summary and as an artifact. If
+  `eval/baseline.json` exists, a drop of more than 5% in Recall@20 or NDCG@10 fails the
+  build. Save a good run's `eval-results.json` there to turn the check on;
 - a Docker build and smoke test of the image.
 
 ## Data
@@ -236,6 +244,11 @@ Real response from the seeded synthetic data:
   "latency": {"total_ms": 5.26, "cache_hit": false, "candidate_ms": 2.37, "rank_ms": 2.742, "candidates": 100}
 }
 ```
+
+Personalised items also carry `"because": {"movie_id": …, "title": …}`: the liked title
+that best explains the pick, scored by co-occurrence, ALS factor similarity and content
+similarity, weighted by how recently it was liked. The page shows it as "Because you
+liked X". `because` is omitted when no liked title is a clear driver.
 
 `source` is one of `personalized`, `cold_start` or `fallback_trending`. Cold-start items
 carry a `{genre_match, trending}` breakdown instead. Null fields (such as `genre` when no
@@ -324,18 +337,31 @@ profiles expire 30 days after their last write.
 
 | signal | definition |
 |---|---|
-| similarity | 0.7 · normalised co-occurrence score + 0.3 · content cosine |
+| similarity | 0.5 · co-occurrence + 0.3 · ALS score + 0.2 · content cosine, each normalised (`RECSYS_SIM_MIX_*`) |
 | recency | `exp(−ln2 · age_years / 15)` on release year |
 | rating_confidence | Bayesian mean rating (prior weight 20) minus an uncertainty term of 1/√(n+1) stars, mapped to [0, 1]. Unrated titles score below almost every rated one, so "unknown" never beats "known good" |
 | genre_affinity | cosine(user genre affinity, item genres), mapped to [0, 1] |
 
-Default weights are `0.60 / 0.05 / 0.20 / 0.15`. They came from a small grid on a
-synthetic seed (7) different from the one reported below (42). Recency barely matters
-on synthetic data because the generator has no release-date effect. Re-tune on real
-data via the `RECSYS_W_*` variables.
+Default weights are `0.60 / 0.05 / 0.20 / 0.15`. Retune them with `eval/tune.py` (below),
+which CI runs on real data for every push.
 
-Personalised candidates come only from titles with at least one interaction. Newly
-added zero-interaction titles get up to 5 reserved `cold_item` slots instead.
+Stage 1 fills the 100-candidate pool from three routes: co-occurrence (50%, top 200
+neighbours per title), ALS (30%) and content (20%). All three draw only from titles with
+at least one interaction; newly added zero-interaction titles get up to 5 reserved
+`cold_item` slots instead.
+
+**ALS** is implicit-feedback alternating least squares (Hu, Koren & Volinsky), in numpy:
+48 factors, 10 iterations, regularisation 0.1, confidence α = 20. It is trained at build
+time and stored in the model file. At request time the user's vector is *folded in*
+from their recent positives with one 48×48 solve. Dataset users, guests after a single
+rating, and anyone whose history just changed are therefore all served from the same
+model. It is skipped above `RECSYS_ALS_MAX_INTERACTIONS` (3M; the 25M dataset needs a
+compiled library). Set `RECSYS_ALS_FACTORS=0` to turn it off.
+
+**Content** is genres plus decade, and optionally free text: MovieLens user tags
+(`tags.csv`, downloaded with the ratings) and TMDB plot overviews, as TF-IDF reduced to
+32 dimensions by SVD. The text part is off by default (`RECSYS_CONTENT_TEXT_WEIGHT=0`);
+the tuner tries 0, 0.15 and 0.3 and keeps it only if validation improves.
 
 Stages 1 and 2 run together in a bounded thread pool, under one time budget
 (`RECSYS_PIPELINE_TIMEOUT_MS`, default 50 ms; `render.yaml` sets 400 ms for the free
@@ -357,7 +383,7 @@ three hard rules:
 ## Tests
 
 ```bash
-pytest -q          # 81 tests, ~40 s
+pytest -q          # 94 tests, ~65 s
 ruff check .
 ```
 
@@ -374,6 +400,10 @@ in-process queue, and fakeredis with Redis Streams. Coverage includes:
 - a ranker forced past the budget → `fallback_trending`, genre-matched, served from the
   cached trending lists, never a 500, and fallbacks not cached; the event loop keeps
   serving while a slow pipeline runs; a saturated pool answers instantly with `busy`
+- ALS on a toy two-group dataset, the ALS route plus explanations in candidates and API
+  responses (cached too), ALS switched off, guests personalised after one rating; text
+  features, TMDB collections as franchises, the TMDB fetch (mocked), prefetched trailers
+  without a key, metadata in the model fingerprint, and the tuner end to end
 - prebuilt model round trip, stale and corrupt artifacts rebuilt, Redis outage mid-run
   (degraded health, reads served, clean 503 on writes), unreachable Redis at start
   (in-memory fallback), guest tokens valid across a restart via Redis, `/metrics`,
@@ -393,6 +423,23 @@ in-process queue, and fakeredis with Redis Streams. Coverage includes:
 python -m eval.run_eval                                    # synthetic, seed 42
 python -m eval.run_eval --ratings data/ratings.csv --max-users 20000 --json eval/results.json
 ```
+
+Strategies compared: popularity, ALS only, candidate generator only (all three
+retrievers blended), and the full two-stage pipeline.
+
+### Tuning
+
+```bash
+python -m eval.tune --ratings data/ratings.csv --json tuned.json
+```
+
+`eval/tune.py` uses two nested time splits. Each user's last 5 interactions are the test
+set, the 5 before those are the validation set, and the rest is training. The search
+covers the stage-1 similarity mix, then ranker weights (24 random samples), then the MMR
+λ, and the content text weight when tags or TMDB text exist. The objective is
+Recall@20 + NDCG@10 on validation only. The winner is then rebuilt on the full training
+split and compared with the defaults on the untouched test split. The script prints the
+`RECSYS_*` settings to adopt. CI runs it on every push.
 
 The holdout is time-based: each user's interactions are sorted by timestamp, and the
 **last 5** are held out (users need ≥ 5 training interactions). Relevant items are
@@ -461,5 +508,10 @@ it waits out 429s instead of counting them.
 - A pipeline job that blows the budget keeps running until it finishes. Its slot stays
   taken meanwhile, so a saturated pool sheds load to trending instead of queueing. A
   process pool would allow hard cancellation.
-- The content embedding uses only genres and decade. Adding plot/tag embeddings
-  (e.g. MovieLens genome tags) would sharpen cold-item retrieval.
+- Text features are TF-IDF + SVD, not a neural sentence encoder: a small model such as
+  MiniLM would capture plot similarity better, but it needs ~500 MB of RAM, more than
+  the free plan has.
+- Guests' ratings update their own profiles immediately, but co-occurrence, ALS item
+  factors and trending are only rebuilt on deploy. A nightly rebuild that folds logged
+  events into training needs a scheduled job (not free on Render), or a GitHub Actions
+  schedule calling a deploy hook.

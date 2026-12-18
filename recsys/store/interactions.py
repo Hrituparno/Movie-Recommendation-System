@@ -6,6 +6,7 @@ All item arrays are indexed by *catalog row*, not movie id.
 
 from __future__ import annotations
 
+import logging
 import math
 
 import numpy as np
@@ -13,9 +14,11 @@ import pandas as pd
 from scipy import sparse
 
 from recsys.domain import UserProfile
+from recsys.store.als import FoldIn, train_als
 from recsys.store.catalog import Catalog
 
 SECONDS_PER_DAY = 86400.0
+log = logging.getLogger(__name__)
 
 
 class InteractionIndex:
@@ -31,6 +34,11 @@ class InteractionIndex:
         rating_uncertainty: float = 1.0,
         history_seed_items: int = 30,
         reference_time: float | None = None,
+        als_factors: int = 48,
+        als_iterations: int = 10,
+        als_reg: float = 0.1,
+        als_alpha: float = 20.0,
+        als_max_interactions: int = 3_000_000,
     ):
         self.catalog = catalog
         self.positive_threshold = positive_threshold
@@ -80,6 +88,17 @@ class InteractionIndex:
         x.sum_duplicates()
         x.data[:] = 1.0
         self.neighbours = self._topk_cosine(x, neighbours_per_item)
+
+        # --- ALS item factors (second collaborative retriever) --------------
+        self.item_factors: np.ndarray | None = None
+        self.fold_in: FoldIn | None = None
+        if als_factors > 0 and 0 < x.nnz <= als_max_interactions:
+            self.item_factors = train_als(
+                x, factors=als_factors, reg=als_reg, alpha=als_alpha, iterations=als_iterations
+            )
+            self.fold_in = FoldIn(self.item_factors, reg=als_reg, alpha=als_alpha)
+        elif als_factors > 0 and x.nnz > als_max_interactions:
+            log.warning("ALS skipped: %d interactions > als_max_interactions", x.nnz)
 
         # --- base user profiles ---------------------------------------------
         self.base_profiles: dict[str, UserProfile] = {}
@@ -151,6 +170,11 @@ class InteractionIndex:
             [self.rating_confidence, np.full(pad, default_conf, np.float32)]
         )
         self.trending = np.concatenate([self.trending, np.zeros(pad, np.float32)])
+        if self.item_factors is not None and self.fold_in is not None:
+            f = self.item_factors.shape[1]
+            self.item_factors = np.vstack([self.item_factors, np.zeros((pad, f), np.float32)])
+            self.fold_in.v = self.item_factors
+            self.fold_in.unit = np.vstack([self.fold_in.unit, np.zeros((pad, f), np.float32)])
         self.neighbours = sparse.csr_matrix(
             (
                 self.neighbours.data,

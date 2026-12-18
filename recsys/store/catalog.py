@@ -43,6 +43,10 @@ class Catalog:
         self._df = movies.reset_index(drop=True)
         # ids added at runtime with no interaction history (cold items)
         self.new_movie_ids: set[int] = set()
+        # optional metadata (attach_metadata): text embeddings and TMDB collections
+        self._text_vecs: dict[int, np.ndarray] = {}
+        self._text_weight = 0.0
+        self._collections: dict[int, int] = {}
         self._genre_vec = TfidfVectorizer(token_pattern=r"[^|]+", lowercase=True)
         genre_docs = self._df["genres"].map(lambda gs: "|".join(gs) if gs else "none")
         self._genre_vec.fit(genre_docs)
@@ -73,7 +77,16 @@ class Catalog:
             if y is not None and not pd.isna(y):
                 d = min(max(int(y) // 10 * 10, DECADES[0]), DECADES[-1])
                 dec[i, DECADES.index(d)] = 1.0
-        emb = np.hstack([g * np.sqrt(GENRE_WEIGHT), dec * np.sqrt(DECADE_WEIGHT)])
+        parts = [g * np.sqrt(GENRE_WEIGHT), dec * np.sqrt(DECADE_WEIGHT)]
+        if self._text_vecs and self._text_weight > 0:
+            dims = len(next(iter(self._text_vecs.values())))
+            text = np.zeros((len(df), dims), dtype=np.float32)
+            for mid, vec in self._text_vecs.items():
+                row = self.index.get(mid)
+                if row is not None:
+                    text[row] = vec
+            parts.append(text * np.sqrt(self._text_weight))
+        emb = np.hstack(parts)
         norms = np.linalg.norm(emb, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         self.embeddings: np.ndarray = (emb / norms).astype(np.float32)
@@ -98,8 +111,50 @@ class Catalog:
             [np.nan if (y is None or pd.isna(y)) else float(y) for y in years], dtype=np.float32
         )
         self.franchises = df["franchise"].to_numpy(dtype=object)
+        self.collections = np.array(
+            [self._collections.get(int(m), -1) for m in self.movie_ids], dtype=np.int64
+        )
         self.titles = df["title"].to_numpy(dtype=object)
         self.genres = [tuple(gs) for gs in df["genres"]]
+
+    # -------------------------------------------------------------- metadata
+    def attach_metadata(
+        self,
+        text: dict[int, str] | None = None,
+        collections: dict[int, int] | None = None,
+        text_weight: float = 0.0,
+        text_dims: int = 32,
+        seed: int = 0,
+    ) -> None:
+        """Add free-text features (user tags, plot overviews) to the content
+        embedding, and series ids (TMDB collections) for the diversity rules.
+
+        Text becomes a dense ``text_dims`` vector via TF-IDF + truncated SVD and
+        is appended to the genre/decade embedding with weight ``text_weight``.
+        Titles without text keep a zero text part.
+        """
+        if collections:
+            self._collections = {int(k): int(v) for k, v in collections.items()}
+        if text and text_weight > 0:
+            from sklearn.decomposition import TruncatedSVD
+
+            ids = [m for m, doc in text.items() if doc.strip() and m in self.index]
+            docs = [text[m] for m in ids]
+            vec = TfidfVectorizer(stop_words="english", min_df=2, max_features=20000, sublinear_tf=True)
+            try:
+                x = vec.fit_transform(docs)
+            except ValueError:  # vocabulary empty after pruning
+                x = None
+            if x is not None and x.shape[1] > text_dims:
+                dense = TruncatedSVD(n_components=text_dims, random_state=seed).fit_transform(x)
+                dense = normalize(dense).astype(np.float32)
+                self._text_vecs = {m: dense[i] for i, m in enumerate(ids) if np.any(dense[i])}
+                self._text_weight = text_weight
+        self._rebuild()
+
+    @property
+    def text_coverage(self) -> int:
+        return len(self._text_vecs)
 
     # ----------------------------------------------------------- persistence
     def __getstate__(self) -> dict:

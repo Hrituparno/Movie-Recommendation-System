@@ -2,12 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**", "fix/**"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -23,10 +27,19 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: ruff format --check .
-      - run: pytest -q
+      - name: Tests
+        shell: bash
+        run: |
+          set -o pipefail
+          pytest -q 2>&1 | tee pytest.log
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Tests"; echo '```'; tail -n 25 pytest.log 2>/dev/null || echo "no log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   eval:
-    name: Offline eval on MovieLens (real data)
+    name: Offline eval and tuning on MovieLens (real data)
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -38,16 +51,38 @@ jobs:
           cache-dependency-path: requirements.txt
       - run: pip install -r requirements.txt
       - name: Download MovieLens latest-small (not redistributed in the repo)
-        run: python -m scripts.fetch_movielens --no-model
-      - name: Evaluate and compare with eval/baseline.json
+        shell: bash
         run: |
+          set -o pipefail
+          python -m scripts.fetch_movielens --no-model --strict 2>&1 | tee fetch.log
+      - name: Evaluate and compare with eval/baseline.json
+        shell: bash
+        run: |
+          set -o pipefail
           python -m eval.run_eval --ratings data/ratings.csv --json eval-results.json \
-            --baseline eval/baseline.json | tee -a "$GITHUB_STEP_SUMMARY"
+            --baseline eval/baseline.json 2>eval.err | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Tune ranking on a validation split
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m eval.tune --ratings data/ratings.csv --json tuned.json 2>tune.err \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Report errors in the summary
+        if: failure()
+        shell: bash
+        run: |
+          for f in fetch.log eval.err tune.err; do
+            [ -s "$f" ] && { echo "### $f"; echo '```'; tail -n 40 "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+          true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: eval-results
-          path: eval-results.json
+          path: |
+            eval-results.json
+            tuned.json
+          if-no-files-found: ignore
 
   docker:
     name: Docker image builds and serves

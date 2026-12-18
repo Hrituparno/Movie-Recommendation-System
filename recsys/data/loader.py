@@ -124,3 +124,26 @@ def load_links(path: Path) -> dict[int, tuple[int | None, int | None]]:
         )
         for r in df.itertuples(index=False)
     }
+
+
+def load_tags(path: Path) -> dict[int, str]:
+    """MovieLens ``tags.csv`` -> {movieId: "space separated, lower-cased tags"}."""
+    if not path.exists():
+        return {}
+    df = pd.read_csv(path, usecols=["movieId", "tag"], dtype={"movieId": "int64", "tag": "string"})
+    df = df.dropna()
+    df["tag"] = df["tag"].str.lower().str.strip()
+    return {int(m): " ".join(g) for m, g in df.groupby("movieId")["tag"]}
+
+
+TMDB_COLUMNS = ["movieId", "collection_id", "overview", "poster_path", "youtube_key"]
+
+
+def load_tmdb(path: Path) -> pd.DataFrame:
+    """``data/tmdb.csv`` written by ``scripts.fetch_tmdb`` (empty frame if absent)."""
+    if not path.exists():
+        return pd.DataFrame(columns=TMDB_COLUMNS)
+    df = pd.read_csv(path, dtype={"movieId": "int64", "collection_id": "Int64"}, keep_default_na=False)
+    for col in ("overview", "poster_path", "youtube_key"):
+        df[col] = df[col].fillna("").astype(str)
+    return df[TMDB_COLUMNS]

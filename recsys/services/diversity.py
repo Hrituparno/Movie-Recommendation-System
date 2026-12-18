@@ -3,8 +3,9 @@
 Rules, applied greedily:
   1. never place two items of the same franchise back to back;
   2. at most ``max_per_franchise`` items per franchise in the list;
-  3. near-duplicate titles count as the same franchise even when the franchise
-     heuristic missed them: title TF-IDF cosine >= ``DUP_THRESHOLD``, or one
+  3. titles in the same TMDB collection (when TMDB data is present) are one
+     franchise; near-duplicate titles count as the same franchise even when the
+     franchise heuristic missed them: title TF-IDF cosine >= ``DUP_THRESHOLD``, or one
      multi-word franchise key prefixing another ("toy story" / "toy story of terror").
 Among items that satisfy the rules, pick argmax of
   lambda * relevance - (1 - lambda) * max_similarity_to_already_selected
@@ -54,6 +55,15 @@ def _franchise_groups(catalog: Catalog, rows: np.ndarray, title_sim: np.ndarray)
             j = keys.get(" ".join(words[:n_words]))
             if j is not None:
                 union(j, i)
+    # same TMDB collection (e.g. Batman Begins / The Dark Knight), when known
+    by_collection: dict[int, int] = {}
+    for i, r in enumerate(rows):
+        col = int(catalog.collections[r]) if hasattr(catalog, "collections") else -1
+        if col >= 0:
+            if col in by_collection:
+                union(by_collection[col], i)
+            else:
+                by_collection[col] = i
     a, b = np.nonzero(np.triu(title_sim >= DUP_THRESHOLD, k=1))
     for i, j in zip(a, b):
         union(int(i), int(j))
@@ -109,7 +119,7 @@ def mmr_rerank(
         it = items[i]
         bd = dict(it.breakdown)
         bd["mmr_penalty"] = round(float(np.max(sim[i, selected[:pos]])) if pos else 0.0, 4)
-        out.append(ScoredItem(movie_id=it.movie_id, score=it.score, breakdown=bd))
+        out.append(ScoredItem(movie_id=it.movie_id, score=it.score, breakdown=bd, because=it.because))
     return out
 
 

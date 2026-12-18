@@ -73,6 +73,7 @@ class Ranker:
         items = [
             ScoredItem(
                 movie_id=c.movie_id,
+                because=c.because,
                 score=float(final[i]),
                 breakdown={
                     "similarity": round(float(sim[i]), 4),
