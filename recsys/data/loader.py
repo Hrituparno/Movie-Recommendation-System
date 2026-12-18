@@ -95,3 +95,17 @@ def load_ratings(path: Path, max_users: int = 0, seed: int = 0) -> pd.DataFrame:
     df = df.rename(columns={"userId": "user_id", "movieId": "movie_id"})
     df["user_id"] = df["user_id"].astype(str)
     return df[["user_id", "movie_id", "rating", "timestamp"]].reset_index(drop=True)
+
+
+def load_links(path: Path) -> dict[int, tuple[int | None, int | None]]:
+    """MovieLens ``links.csv`` -> {movieId: (imdbId, tmdbId)}; empty if missing."""
+    if not path.exists():
+        return {}
+    df = pd.read_csv(path, dtype={"movieId": "int64", "imdbId": "Int64", "tmdbId": "Int64"})
+    return {
+        int(r.movieId): (
+            None if pd.isna(r.imdbId) else int(r.imdbId),
+            None if pd.isna(r.tmdbId) else int(r.tmdbId),
+        )
+        for r in df.itertuples(index=False)
+    }

@@ -31,6 +31,7 @@ class Recommender:
         self.catalog = catalog
         self.index = index
         self.settings = settings
+        self.data_source = "custom"
         self.trending = TrendingService(catalog, index)
         self.candidates = CandidateGenerator(
             catalog,

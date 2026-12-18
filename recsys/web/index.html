@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Movie Recommendation System — live demo</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E%F0%9F%8E%AC%3C/text%3E%3C/svg%3E">
+<meta name="description" content="A two-stage movie recommender (candidate generation + ranking with diversity) running live on MovieLens data.">
+<style>
+  :root {
+    --bg: #0d0f14; --panel: #151922; --panel-2: #1c2130; --line: #2a3142;
+    --text: #e9ecf2; --muted: #9aa3b5; --accent: #f5b942; --accent-2: #ff6b5b;
+    --good: #4cc38a; --info: #6aa7ff; --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--accent); }
+  button { font: inherit; cursor: pointer; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 18px 60px; }
+
+  header { padding: 28px 0 18px; display: flex; flex-wrap: wrap; gap: 14px; align-items: end; justify-content: space-between; }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -.01em; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); margin-top: 4px; }
+  .status { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pill { border: 1px solid var(--line); background: var(--panel); border-radius: 999px; padding: 4px 11px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+  .pill b { color: var(--text); font-weight: 600; }
+
+  .layout { display: grid; grid-template-columns: 340px 1fr; gap: 18px; align-items: start; }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } main { order: -1; } }
+  @media (max-width: 560px) {
+    main .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    main .poster .ph { font-size: 15px; } main .meta { padding: 8px 9px 10px; } main .meta .t { font-size: 14px; }
+    main .bar { grid-template-columns: 70px 1fr 30px; }
+  }
+  .hint { background: rgba(106,167,255,.08); border: 1px solid rgba(106,167,255,.3); color: var(--text); border-radius: 10px; padding: 9px 12px; font-size: 13.5px; margin-bottom: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
+  .card + .card { margin-top: 14px; }
+  .card h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1; min-width: 0; }
+  .muted { color: var(--muted); font-size: 13px; }
+
+  input[type=text], select { width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font: inherit; }
+  input[type=text]:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .btn { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 7px 12px; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); color: #1a1405; border-color: var(--accent); font-weight: 600; }
+  .btn.sm { padding: 4px 9px; font-size: 13px; border-radius: 8px; }
+  .btn.ghost { background: transparent; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); background: var(--panel-2); color: var(--muted); border-radius: 999px; padding: 4px 10px; font-size: 13px; }
+  .chip.on { background: rgba(245,185,66,.15); color: var(--accent); border-color: var(--accent); }
+
+  .results { margin-top: 10px; display: grid; gap: 8px; }
+  .result { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; }
+  .result .t { font-weight: 600; }
+  .stars { display: inline-flex; gap: 1px; }
+  .stars button { background: none; border: none; color: #556; font-size: 18px; padding: 0 1px; line-height: 1; }
+  .stars button:hover, .stars button:hover ~ button { color: #556; }
+  .stars:hover button { color: var(--accent); }
+  .stars button:hover ~ button { color: #556; }
+
+  .recs-head { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .badge { font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 4px 10px; border-radius: 999px; }
+  .badge.personalized { background: rgba(76,195,138,.15); color: var(--good); }
+  .badge.cold_start { background: rgba(106,167,255,.15); color: var(--info); }
+  .badge.fallback_trending { background: rgba(255,107,91,.15); color: var(--accent-2); }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 14px; }
+  .movie { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; }
+  .poster.noimg { aspect-ratio: 16 / 11; }
+  .poster { aspect-ratio: 2 / 3; position: relative; display: grid; place-items: end start; padding: 12px; overflow: hidden; }
+  .poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .poster .ph { position: relative; font-weight: 800; font-size: 19px; line-height: 1.15; text-shadow: 0 2px 12px rgba(0,0,0,.6); }
+  .poster .rank { position: absolute; top: 8px; left: 8px; background: rgba(0,0,0,.6); border-radius: 8px; padding: 2px 8px; font-size: 12px; font-weight: 700; z-index: 1; }
+  .poster .play { position: absolute; inset: 0; margin: auto; width: 54px; height: 54px; border-radius: 50%; border: none; background: rgba(0,0,0,.55); color: #fff; font-size: 20px; opacity: 0; transition: opacity .15s; z-index: 1; }
+  .movie:hover .play, .play:focus { opacity: 1; }
+  @media (hover: none) { .poster .play { opacity: .85; } }
+  .meta { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+  .meta .t { font-weight: 650; line-height: 1.25; }
+  .meta .g { color: var(--muted); font-size: 12.5px; }
+  .actions { display: flex; gap: 6px; margin-top: auto; flex-wrap: wrap; }
+  details.why summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+  .bar { display: grid; grid-template-columns: 92px 1fr 36px; gap: 6px; align-items: center; font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .bar i { display: block; height: 6px; border-radius: 3px; background: var(--line); position: relative; overflow: hidden; }
+  .bar i::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--w); background: var(--accent); border-radius: 3px; }
+
+  .likes { display: flex; flex-wrap: wrap; gap: 6px; }
+  .empty { color: var(--muted); padding: 30px; text-align: center; border: 1px dashed var(--line); border-radius: var(--radius); }
+
+  dialog { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: var(--radius); padding: 0; width: min(900px, 94vw); }
+  dialog::backdrop { background: rgba(0,0,0,.75); }
+  .dlg-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); gap: 10px; }
+  .video { aspect-ratio: 16 / 9; background: #000; }
+  .video iframe { width: 100%; height: 100%; border: 0; display: block; }
+  .dlg-body { padding: 18px; }
+
+  .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--panel-2); border: 1px solid var(--accent); padding: 9px 16px; border-radius: 999px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 10; }
+  .toast.show { opacity: 1; }
+
+  .how { margin-top: 26px; }
+  .how pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 14px; overflow-x: auto; font-size: 12.5px; color: var(--muted); }
+  .skeleton { background: linear-gradient(90deg, var(--panel) 0%, var(--panel-2) 50%, var(--panel) 100%); background-size: 200% 100%; animation: sk 1.2s infinite; border-radius: var(--radius); height: 360px; }
+  @keyframes sk { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+  footer { margin-top: 30px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Movie <span>Recommendation</span> System</h1>
+      <div class="sub">Two-stage recommender running live: candidate generation → ranking → diversity re-rank.</div>
+    </div>
+    <div class="status" id="status"><span class="pill">connecting… (a sleeping free server can take ~1 min to wake)</span></div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div class="card">
+        <h2>Who's watching</h2>
+        <div class="row">
+          <div class="grow"><b id="who">—</b><div class="muted" id="whoNote"></div></div>
+          <button class="btn sm" id="resetBtn" title="Start over as a brand-new user">New guest</button>
+        </div>
+        <div style="margin-top:10px">
+          <label class="muted" for="userPick">Or explore as an existing MovieLens user</label>
+          <select id="userPick"><option value="">—</option></select>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>1 · Pick genres you like</h2>
+        <div class="chips" id="genres"></div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn primary sm" id="saveGenres">Save genres</button>
+          <span class="muted">Used for cold-start picks.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2 · Rate movies you've seen</h2>
+        <input type="text" id="q" placeholder="Search a title, e.g. Toy Story" autocomplete="off">
+        <div class="results" id="results"></div>
+      </div>
+
+      <div class="card">
+        <h2>Your taste so far</h2>
+        <div class="likes" id="likes"><span class="muted">Nothing yet. Rate a movie 4★ or more.</span></div>
+        <div class="muted" id="counts" style="margin-top:8px"></div>
+      </div>
+    </aside>
+
+    <main>
+      <div class="card">
+        <div class="recs-head">
+          <div class="row">
+            <span class="badge" id="source">…</span>
+            <span class="pill" id="latency">—</span>
+          </div>
+          <div class="row">
+            <select id="genreFilter" style="width:auto"><option value="">All genres</option></select>
+            <button class="btn sm" id="refresh">Refresh</button>
+          </div>
+        </div>
+        <div class="hint" id="hint" hidden>New here? These are trending picks. Pick genres or rate a few movies you've seen (<a href="#q" id="hintLink">search</a>) and they become personal.</div>
+        <div class="grid" id="recs"></div>
+      </div>
+
+      <details class="how card">
+        <summary><b>How it works</b></summary>
+        <pre>GET /v1/recommendations/{user}
+  cache hit?  ── yes ──► cached list (seen titles filtered out)
+      │ no
+      ▼
+  no liked titles yet? ── yes ──► COLD START: your genres ⊗ time-decayed trending
+      │ no
+      ▼
+  STAGE 1  candidate generator → 100 candidates
+           • item co-occurrence ("people who liked X also liked Y")
+           • content similarity (genres + era), lets brand-new titles in
+  STAGE 2  ranker (50 ms budget)
+           score = 0.60·similarity + 0.05·recency + 0.20·rating confidence + 0.15·genre affinity
+           MMR diversity: no sequels back-to-back, ≤2 per franchise
+      │ timeout / error ──► FALLBACK: cached trending for the genre (never a 500)
+      ▼
+POST /v1/events  (rating · skip · view · click, idempotent by event_id)
+  → queue → worker updates your profile → rating/skip invalidates your cache</pre>
+        <p class="muted">API docs: <a href="/docs">/docs</a> · Source: <a href="https://github.com/Hrituparno/Movie-Recommendation-System" target="_blank" rel="noopener">GitHub</a></p>
+      </details>
+    </main>
+  </div>
+
+  <footer>
+    Ratings data: <a href="https://grouplens.org/datasets/movielens/" target="_blank" rel="noopener">MovieLens</a> (GroupLens Research).
+    Trailers are official videos hosted on YouTube; this site does not host or stream films.
+    <span id="tmdbNote"></span>
+  </footer>
+</div>
+
+<dialog id="dlg">
+  <div class="dlg-head">
+    <b id="dlgTitle">Trailer</b>
+    <button class="btn sm ghost" id="dlgClose" aria-label="Close">✕</button>
+  </div>
+  <div id="dlgContent"></div>
+</dialog>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+
+let userId = store.get("recsys.user") || ("guest-" + uuid().slice(0, 8));
+store.set("recsys.user", userId);
+let health = null;
+let chosenGenres = new Set();
+const detailCache = new Map();
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
+  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2200);
+}
+
+function hue(str) { let h = 0; for (const c of str) h = (h * 31 + c.charCodeAt(0)) % 360; return h; }
+function posterStyle(title) {
+  const h = hue(title);
+  return `background: linear-gradient(160deg, hsl(${h} 45% 32%), hsl(${(h + 50) % 360} 50% 12%));`;
+}
+function cleanTitle(t) { return t.replace(/\s*\(\d{4}\)\s*$/, ""); }
+function year(t) { const m = t.match(/\((\d{4})\)\s*$/); return m ? m[1] : ""; }
+
+// ------------------------------------------------------------------ status
+async function loadHealth() {
+  for (let i = 0; i < 30; i++) {
+    try { health = await api("/v1/health"); break; } catch { await new Promise(r => setTimeout(r, 3000)); }
+  }
+  if (!health) { $("#status").innerHTML = `<span class="pill">server unavailable</span>`; return; }
+  const s = health.store;
+  $("#status").innerHTML = `
+    <span class="pill">data <b>${esc(s.data_source)}</b></span>
+    <span class="pill"><b>${s.movies.toLocaleString()}</b> movies</span>
+    <span class="pill">trailers <b>${s.trailers === "tmdb" ? "embedded" : "via YouTube"}</b></span>`;
+  if (s.trailers === "tmdb") $("#tmdbNote").textContent = "Posters and trailer lookup use the TMDB API but are not endorsed or certified by TMDB.";
+}
+
+// ------------------------------------------------------------------ user
+function setWho() {
+  $("#who").textContent = userId;
+  $("#whoNote").textContent = userId.startsWith("guest-") ? "Your guest id is kept in this browser." : "MovieLens user (history from the dataset).";
+}
+async function loadProfile() {
+  const p = await api(`/v1/users/${encodeURIComponent(userId)}/profile`);
+  chosenGenres = new Set(p.onboarding_genres);
+  document.querySelectorAll("#genres .chip").forEach(c => c.classList.toggle("on", chosenGenres.has(c.dataset.g)));
+  $("#likes").innerHTML = p.recent_likes.length
+    ? p.recent_likes.map(m => `<span class="chip on" title="${esc(m.genres.join(", "))}">${esc(m.title)}</span>`).join("")
+    : `<span class="muted">Nothing yet. Rate a movie 4★ or more.</span>`;
+  $("#counts").textContent = `${p.seen_count} seen · ${p.skipped_count} skipped`;
+}
+
+async function loadGenres() {
+  const gs = await api("/v1/genres");
+  $("#genres").innerHTML = gs.map(g => `<button class="chip" data-g="${esc(g)}">${esc(g)}</button>`).join("");
+  $("#genreFilter").innerHTML = `<option value="">All genres</option>` + gs.map(g => `<option>${esc(g)}</option>`).join("");
+  $("#genres").addEventListener("click", (e) => {
+    const b = e.target.closest(".chip"); if (!b) return;
+    const g = b.dataset.g; chosenGenres.has(g) ? chosenGenres.delete(g) : chosenGenres.add(g);
+    b.classList.toggle("on", chosenGenres.has(g));
+  });
+}
+
+async function loadDemoUsers() {
+  const users = await api("/v1/demo/users?limit=8");
+  $("#userPick").innerHTML = `<option value="">—</option>` + users.map(u => `<option value="${esc(u)}">User ${esc(u)}</option>`).join("");
+}
+
+// ------------------------------------------------------------------ events
+async function sendEvent(movieId, type, rating) {
+  const body = { event_id: uuid(), user_id: userId, movie_id: movieId, event_type: type };
+  if (type === "rating") body.rating = rating;
+  await api("/v1/events", { method: "POST", body: JSON.stringify(body) });
+  if (type === "click") return;  // interest signal only; no visible change
+  toast(type === "rating" ? `Rated ${rating}★, updating picks…` : "Got it, fewer like that");
+  // the worker applies events asynchronously; give it a moment
+  setTimeout(() => { loadRecs(); loadProfile(); }, 450);
+}
+
+// ------------------------------------------------------------------ search
+let searchTimer;
+$("#q").addEventListener("input", (e) => {
+  clearTimeout(searchTimer);
+  const q = e.target.value.trim();
+  if (!q) { $("#results").innerHTML = ""; return; }
+  searchTimer = setTimeout(async () => {
+    const res = await api(`/v1/movies/search?q=${encodeURIComponent(q)}&limit=6`);
+    $("#results").innerHTML = res.length ? res.map(m => `
+      <div class="result" data-id="${m.movie_id}">
+        <div class="t">${esc(m.title)}</div>
+        <div class="muted">${esc(m.genres.join(" · ") || "—")}</div>
+        <div class="row" style="margin-top:6px; justify-content:space-between">
+          <span class="stars" aria-label="Rate">${[1,2,3,4,5].map(n => `<button data-rate="${n}" title="${n} star${n>1?"s":""}">★</button>`).join("")}</span>
+          <span class="row">
+            <button class="btn sm" data-act="trailer">▶</button>
+            <button class="btn sm" data-act="skip" title="Not interested">✕</button>
+          </span>
+        </div>
+      </div>`).join("") : `<div class="muted">No matches.</div>`;
+  }, 220);
+});
+$("#results").addEventListener("click", (e) => {
+  const row = e.target.closest(".result"); if (!row) return;
+  const id = +row.dataset.id;
+  const rate = e.target.closest("[data-rate]");
+  if (rate) { sendEvent(id, "rating", +rate.dataset.rate); row.style.opacity = .5; return; }
+  const act = e.target.closest("[data-act]")?.dataset.act;
+  if (act === "trailer") openTrailer(id, row.querySelector(".t").textContent);
+  if (act === "skip") { sendEvent(id, "skip"); row.remove(); }
+});
+
+// ------------------------------------------------------------------ recs
+const LABELS = { similarity: "similarity", recency: "recency", rating_confidence: "rating conf.", genre_affinity: "genre affinity", genre_match: "genre match", trending: "trending" };
+async function loadRecs() {
+  const genre = $("#genreFilter").value;
+  if (!$("#recs").children.length) $("#recs").innerHTML = `<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>`;
+  let r;
+  try {
+    r = await api(`/v1/recommendations/${encodeURIComponent(userId)}?limit=12${genre ? "&genre=" + encodeURIComponent(genre) : ""}`);
+  } catch (e) { $("#recs").innerHTML = `<div class="empty">Couldn't load recommendations (${esc(e.message)}).</div>`; return; }
+  const src = $("#source");
+  src.className = "badge " + r.source;
+  src.textContent = { personalized: "Personalized", cold_start: "Cold start", fallback_trending: "Fallback: trending" }[r.source] || r.source;
+  $("#hint").hidden = r.source !== "cold_start";
+  const L = r.latency;
+  $("#latency").innerHTML = `<b>${L.total_ms.toFixed(1)} ms</b> ${L.cache_hit ? "· cache hit" : L.rank_ms != null ? `· retrieve ${L.candidate_ms.toFixed(1)} · rank ${L.rank_ms.toFixed(1)}` : ""}`;
+  if (!r.items.length) { $("#recs").innerHTML = `<div class="empty">No titles match that filter.</div>`; return; }
+  $("#recs").innerHTML = r.items.map((it, i) => {
+    const bars = Object.entries(it.breakdown).filter(([k]) => LABELS[k]).map(([k, v]) =>
+      `<div class="bar"><span>${LABELS[k]}</span><i style="--w:${Math.round(Math.max(0, Math.min(1, v)) * 100)}%"></i><span>${v.toFixed(2)}</span></div>`).join("");
+    return `
+    <article class="movie" data-id="${it.movie_id}" data-title="${esc(it.title)}">
+      <div class="poster noimg" style="${posterStyle(it.title)}">
+        <span class="rank">#${i + 1}</span>
+        <div class="ph">${esc(cleanTitle(it.title))}</div>
+        <button class="play" data-act="trailer" aria-label="Play trailer">▶</button>
+      </div>
+      <div class="meta">
+        <div class="t">${esc(cleanTitle(it.title))} <span class="muted">${year(it.title)}</span></div>
+        <div class="g">${esc(it.genres.join(" · "))}</div>
+        ${bars ? `<details class="why"><summary>Why this? score ${it.score.toFixed(2)}</summary>${bars}</details>` : ""}
+        <div class="actions">
+          <button class="btn sm" data-act="trailer">▶ Trailer</button>
+          <button class="btn sm" data-act="love" title="Seen it and loved it (5★)">♥</button>
+          <button class="btn sm" data-act="skip" title="Not interested">✕</button>
+        </div>
+      </div>
+    </article>`;
+  }).join("");
+  if (health?.store?.trailers === "tmdb") loadPosters();
+}
+
+async function movieDetail(id) {
+  if (!detailCache.has(id)) detailCache.set(id, api(`/v1/movies/${id}`).catch(() => null));
+  return detailCache.get(id);
+}
+async function loadPosters() {
+  document.querySelectorAll("#recs .movie").forEach(async (card) => {
+    const d = await movieDetail(+card.dataset.id);
+    if (d?.trailer?.poster_url && !card.querySelector(".poster img")) {
+      const img = new Image(); img.alt = ""; img.loading = "lazy"; img.src = d.trailer.poster_url;
+      img.onload = () => { card.querySelector(".ph").style.display = "none"; card.querySelector(".poster").classList.remove("noimg"); };
+      card.querySelector(".poster").prepend(img);
+    }
+  });
+}
+
+$("#recs").addEventListener("click", (e) => {
+  const card = e.target.closest(".movie"); if (!card) return;
+  const act = e.target.closest("[data-act]")?.dataset.act; if (!act) return;
+  const id = +card.dataset.id;
+  if (act === "trailer") openTrailer(id, card.dataset.title);
+  if (act === "love") sendEvent(id, "rating", 5);
+  if (act === "skip") { card.style.opacity = .35; sendEvent(id, "skip"); }
+});
+
+// ------------------------------------------------------------------ trailer
+async function openTrailer(id, title) {
+  const dlg = $("#dlg");
+  $("#dlgTitle").textContent = title;
+  $("#dlgContent").innerHTML = `<div class="dlg-body muted">Finding the trailer…</div>`;
+  dlg.showModal();
+  sendEvent(id, "click").catch(() => {});
+  const d = await movieDetail(id);
+  if (!d) { $("#dlgContent").innerHTML = `<div class="dlg-body">Couldn't look up this title.</div>`; return; }
+  const t = d.trailer;
+  const links = [
+    `<a href="${esc(t.youtube_search_url)}" target="_blank" rel="noopener">Search on YouTube</a>`,
+    t.imdb_url ? `<a href="${esc(t.imdb_url)}" target="_blank" rel="noopener">IMDb</a>` : "",
+    t.tmdb_url ? `<a href="${esc(t.tmdb_url)}" target="_blank" rel="noopener">TMDB</a>` : "",
+  ].filter(Boolean).join(" · ");
+  if (t.youtube_id) {
+    $("#dlgContent").innerHTML = `
+      <div class="video"><iframe src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(t.youtube_id)}?autoplay=1&rel=0"
+        title="${esc(title)} trailer" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe></div>
+      <div class="dlg-body muted">${links}</div>`;
+  } else {
+    $("#dlgContent").innerHTML = `
+      <div class="dlg-body">
+        <p>This title's trailer opens on YouTube.</p>
+        <p><a class="btn primary" href="${esc(t.youtube_search_url)}" target="_blank" rel="noopener">▶ Watch trailer on YouTube</a></p>
+        ${t.imdb_url || t.tmdb_url ? `<p class="muted">${links.replace(/^[^·]*·\s*/, "")}</p>` : ""}
+      </div>`;
+  }
+}
+$("#dlgClose").addEventListener("click", () => $("#dlg").close());
+$("#dlg").addEventListener("close", () => { $("#dlgContent").innerHTML = ""; });  // stops playback
+$("#dlg").addEventListener("click", (e) => { if (e.target === $("#dlg")) $("#dlg").close(); });
+
+// ------------------------------------------------------------------ wiring
+$("#saveGenres").addEventListener("click", async () => {
+  if (!chosenGenres.size) { toast("Pick at least one genre"); return; }
+  await api(`/v1/users/${encodeURIComponent(userId)}/preferences`, { method: "PUT", body: JSON.stringify({ genres: [...chosenGenres] }) });
+  toast("Genres saved"); loadRecs();
+});
+$("#resetBtn").addEventListener("click", () => {
+  userId = "guest-" + uuid().slice(0, 8); store.set("recsys.user", userId);
+  $("#userPick").value = ""; setWho(); loadProfile(); loadRecs(); toast("Fresh start: brand-new user");
+});
+$("#userPick").addEventListener("change", (e) => {
+  if (!e.target.value) return;
+  userId = e.target.value; setWho(); loadProfile(); loadRecs();
+});
+$("#genreFilter").addEventListener("change", loadRecs);
+$("#refresh").addEventListener("click", loadRecs);
+$("#hintLink").addEventListener("click", (e) => { e.preventDefault(); $("#q").scrollIntoView({ behavior: "smooth", block: "center" }); $("#q").focus({ preventScroll: true }); });
+
+(async function init() {
+  setWho();
+  await loadHealth();
+  if (!health) return;
+  await Promise.all([loadGenres(), loadDemoUsers()]);
+  await Promise.all([loadProfile(), loadRecs()]);
+})();
+</script>
+</body>
+</html>

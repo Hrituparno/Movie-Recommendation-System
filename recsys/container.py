@@ -8,10 +8,12 @@ from redis.asyncio import Redis
 
 from recsys.cache import Cache, MemoryCache, RedisCache
 from recsys.config import Settings
+from recsys.data.loader import load_links
 from recsys.events.processor import EventProcessor
 from recsys.events.queue import EventQueue, InProcessQueue, RedisStreamQueue
 from recsys.services.recommender import Recommender
 from recsys.services.serving import RecommendationService
+from recsys.services.trailers import TrailerService
 from recsys.store.profiles import MemoryProfileStore, ProfileStore, RedisProfileStore
 
 
@@ -24,6 +26,7 @@ class Container:
     queue: EventQueue
     processor: EventProcessor
     service: RecommendationService
+    trailers: TrailerService
     redis: Redis | None = None
 
     async def close(self) -> None:
@@ -57,4 +60,5 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
         dedupe_ttl_seconds=settings.idempotency_ttl_seconds,
     )
     service = RecommendationService(recommender, cache, profiles, settings)
-    return Container(settings, recommender, cache, profiles, queue, processor, service, redis)
+    trailers = TrailerService(recommender.catalog, load_links(settings.links_path), settings.tmdb_api_key)
+    return Container(settings, recommender, cache, profiles, queue, processor, service, trailers, redis)

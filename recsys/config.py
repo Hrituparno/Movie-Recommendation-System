@@ -36,6 +36,11 @@ class Settings:
     # interaction log is generated on top of the real catalog.
     ratings_path: Path = REPO_ROOT / "data" / "ratings.csv"
     synthetic_if_missing: bool = True
+    # MovieLens links.csv (movieId,imdbId,tmdbId) used for trailer / poster lookup
+    links_path: Path = REPO_ROOT / "data" / "links.csv"
+    # Optional TMDB credential (v3 API key or v4 read token) for embeddable
+    # trailers and posters. Never commit it: set RECSYS_TMDB_API_KEY in the host.
+    tmdb_api_key: str = ""
     synthetic_users: int = 2000
     synthetic_seed: int = 42
     # Cap on users loaded from a real ratings file (0 = all). Useful for the

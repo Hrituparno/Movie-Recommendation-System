@@ -19,7 +19,9 @@ log = logging.getLogger(__name__)
 def load_interactions(settings: Settings, movies: pd.DataFrame) -> pd.DataFrame:
     if settings.ratings_path.exists():
         log.info("loading ratings from %s", settings.ratings_path)
-        return load_ratings(settings.ratings_path, settings.max_users, settings.synthetic_seed)
+        df = load_ratings(settings.ratings_path, settings.max_users, settings.synthetic_seed)
+        df.attrs["source"] = f"MovieLens ratings ({df['user_id'].nunique():,} users, {len(df):,} ratings)"
+        return df
     if not settings.synthetic_if_missing:
         raise FileNotFoundError(f"ratings file not found: {settings.ratings_path}")
     log.warning(
@@ -28,7 +30,9 @@ def load_interactions(settings: Settings, movies: pd.DataFrame) -> pd.DataFrame:
         settings.synthetic_users,
         settings.synthetic_seed,
     )
-    return generate_interactions(movies, settings.synthetic_users, settings.synthetic_seed)
+    df = generate_interactions(movies, settings.synthetic_users, settings.synthetic_seed)
+    df.attrs["source"] = f"synthetic ({settings.synthetic_users:,} users, {len(df):,} interactions)"
+    return df
 
 
 def build_index(settings: Settings, catalog: Catalog, interactions: pd.DataFrame) -> InteractionIndex:
@@ -47,4 +51,6 @@ def build_recommender(settings: Settings, interactions: pd.DataFrame | None = No
     catalog = Catalog(movies)
     if interactions is None:
         interactions = load_interactions(settings, movies)
-    return Recommender(catalog, build_index(settings, catalog, interactions), settings)
+    rec = Recommender(catalog, build_index(settings, catalog, interactions), settings)
+    rec.data_source = interactions.attrs.get("source", "custom")
+    return rec

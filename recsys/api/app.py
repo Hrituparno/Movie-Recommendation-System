@@ -1,4 +1,5 @@
-"""FastAPI application: /v1/recommendations, /v1/events, /v1/health."""
+"""FastAPI application: /v1/recommendations, /v1/events, /v1/health, movie search,
+trailers, and the demo web page at ``/``."""
 
 from __future__ import annotations
 
@@ -6,8 +7,10 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path as FsPath
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request, Response, status
+from fastapi.responses import FileResponse
 
 from recsys.api.schemas import (
     ID_PATTERN,
@@ -15,10 +18,14 @@ from recsys.api.schemas import (
     EventIn,
     HealthOut,
     LatencyInfo,
+    MovieDetailOut,
+    MovieOut,
     PreferencesIn,
     PreferencesOut,
     RecommendationsOut,
     RecommendedItem,
+    TrailerOut,
+    UserProfileOut,
 )
 from recsys.bootstrap import build_recommender
 from recsys.cache import version_key
@@ -27,6 +34,7 @@ from recsys.container import Container, build_container
 from recsys.events.queue import InProcessQueue
 
 log = logging.getLogger(__name__)
+WEB_DIR = FsPath(__file__).resolve().parent.parent / "web"
 
 
 def create_app(
@@ -155,6 +163,59 @@ def create_app(
         await c.cache.incr(version_key(user_id))
         return PreferencesOut(user_id=user_id, genres=valid, ignored=ignored)
 
+    def movie_out(c: Container, movie_id: int) -> MovieOut:
+        m = c.recommender.catalog.meta(movie_id)
+        return MovieOut(movie_id=m.movie_id, title=m.title, year=m.year, genres=list(m.genres))
+
+    @app.get("/", include_in_schema=False)
+    async def demo_page() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html", media_type="text/html")
+
+    @app.get("/v1/genres", response_model=list[str])
+    async def genres(request: Request) -> list[str]:
+        return ctr(request).recommender.catalog.genre_list
+
+    @app.get("/v1/movies/search", response_model=list[MovieOut])
+    async def search_movies(
+        request: Request,
+        q: str = Query(..., min_length=1, max_length=100),
+        limit: int = Query(8, ge=1, le=25),
+    ) -> list[MovieOut]:
+        c = ctr(request)
+        ids = c.recommender.catalog.search(q, limit, c.recommender.index.popularity)
+        return [movie_out(c, m) for m in ids]
+
+    @app.get("/v1/movies/{movie_id}", response_model=MovieDetailOut)
+    async def movie_detail(request: Request, movie_id: int = Path(..., ge=1)) -> MovieDetailOut:
+        c = ctr(request)
+        if movie_id not in c.recommender.catalog:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"unknown movie_id {movie_id}")
+        info = await asyncio.to_thread(c.trailers.get, movie_id)
+        trailer = TrailerOut(**{k: v for k, v in info.as_dict().items() if k != "movie_id"})
+        return MovieDetailOut(**movie_out(c, movie_id).model_dump(), trailer=trailer)
+
+    @app.get("/v1/users/{user_id}/profile", response_model=UserProfileOut)
+    async def user_profile(request: Request, user_id: str = Path(..., pattern=ID_PATTERN)) -> UserProfileOut:
+        c = ctr(request)
+        p = await c.service.profile(user_id)
+        cat = c.recommender.catalog
+        likes = [movie_out(c, m) for m in reversed(p.recent_positive[-8:]) if m in cat]
+        return UserProfileOut(
+            user_id=user_id,
+            is_new=c.recommender.is_cold_start(p),
+            onboarding_genres=p.onboarding_genres,
+            recent_likes=likes,
+            seen_count=len(p.seen),
+            skipped_count=len(p.skipped),
+        )
+
+    @app.get("/v1/demo/users", response_model=list[str])
+    async def demo_users(request: Request, limit: int = Query(6, ge=1, le=20)) -> list[str]:
+        """Existing users with a decent history, for the demo page's picker."""
+        profiles = ctr(request).recommender.index.base_profiles
+        ranked = sorted(profiles.values(), key=lambda p: (-min(len(p.recent_positive), 30), p.user_id))
+        return [p.user_id for p in ranked[: limit * 5 : 5]]
+
     @app.get("/v1/health", response_model=HealthOut)
     async def health(request: Request, response: Response) -> HealthOut:
         c = ctr(request)
@@ -163,6 +224,8 @@ def create_app(
             "ok": len(cat) > 0,
             "movies": len(cat),
             "users_indexed": len(c.recommender.index.base_profiles),
+            "data_source": c.recommender.data_source,
+            "trailers": "tmdb" if c.trailers.tmdb_enabled else "youtube_search",
         }
         if c.redis is None:
             redis_state = "not_configured"

@@ -77,3 +77,32 @@ class HealthOut(BaseModel):
     store: dict[str, object]
     redis: Literal["ok", "down", "not_configured"]
     queue: dict[str, object]
+
+
+class MovieOut(BaseModel):
+    movie_id: int
+    title: str
+    year: int | None
+    genres: list[str]
+
+
+class TrailerOut(BaseModel):
+    youtube_id: str | None
+    youtube_search_url: str
+    imdb_url: str | None
+    tmdb_url: str | None
+    poster_url: str | None
+    source: Literal["tmdb", "search"]
+
+
+class MovieDetailOut(MovieOut):
+    trailer: TrailerOut
+
+
+class UserProfileOut(BaseModel):
+    user_id: str
+    is_new: bool
+    onboarding_genres: list[str]
+    recent_likes: list[MovieOut]
+    seen_count: int
+    skipped_count: int

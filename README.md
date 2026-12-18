@@ -4,6 +4,9 @@ A two-stage movie recommender with real-time event ingestion, Redis caching, gra
 degradation and a reproducible offline evaluation harness. It is built on the
 [MovieLens 25M](https://grouplens.org/datasets/movielens/) catalog (62,423 titles).
 
+**Live demo:** _link added after the first deploy_. It runs on Render's free tier, so the first
+visit after a quiet spell takes about a minute while the server wakes up.
+
 The project began as a notebook (kept in [`notebooks/`](notebooks/)). The notebook ran
 TF-IDF title/genre search plus a "users who liked this also liked" score for a single
 seed title. Its title cleaning and genre TF-IDF features carry over into
@@ -111,6 +114,39 @@ python -m recsys.events.worker
 All settings are environment variables; see [`.env.example`](.env.example).
 
 ---
+
+## Live demo page
+
+`GET /` serves a single-page demo (`recsys/web/index.html`, no build step) on top of the same API.
+Visitors can:
+
+- start as a brand-new guest (id kept in their browser) and get **cold-start** picks,
+  then pick genres for onboarding;
+- search titles (the original notebook's TF-IDF title search) and rate them 1–5★, or
+  skip them. Each action is a `POST /v1/events`, and the list turns **personalized**
+  within a second;
+- explore as an existing MovieLens user;
+- open "Why this?" on any card for the score breakdown, and see the source label and
+  latency per request;
+- watch a title's **trailer**. With `RECSYS_TMDB_API_KEY` set, the official YouTube
+  trailer is found via TMDB and plays inside the page (youtube-nocookie embed), and
+  posters appear on the cards. Without a key, the button opens a YouTube search for
+  the title's official trailer. Only trailers are linked; the site never hosts or
+  streams films.
+
+Extra endpoints behind the page: `GET /v1/movies/search?q=`, `GET /v1/movies/{id}` (with
+trailer info), `GET /v1/users/{id}/profile`, `GET /v1/genres`, `GET /v1/demo/users`.
+
+### Deploying (Render, free)
+
+`render.yaml` describes one free web service. The build runs
+`python -m scripts.fetch_movielens`, which downloads the **MovieLens latest-small**
+ratings (100k ratings, 610 users) and `links.csv` from GroupLens. They're fetched
+during the build, not committed, because the MovieLens licence doesn't allow
+redistribution. If the download fails, the service falls back to synthetic data, and
+`/v1/health` → `store.data_source` says which dataset is live. To enable embedded
+trailers and posters, get a free API key at themoviedb.org and set
+`RECSYS_TMDB_API_KEY` in the Render dashboard (never commit it).
 
 ## Data
 

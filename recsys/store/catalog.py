@@ -107,6 +107,28 @@ class Catalog:
             franchise=str(self.franchises[i]),
         )
 
+    def search(self, query: str, k: int = 10, popularity: np.ndarray | None = None) -> list[int]:
+        """Title search (the notebook's ``search_by_title``): TF-IDF cosine over
+        cleaned titles, lightly boosted by popularity so well-known films win ties."""
+        q = clean_title(query).lower().strip()
+        if not q:
+            return []
+        vec = self._title_vec.transform([q])
+        if vec.nnz == 0:
+            return []
+        sim = (self.title_tfidf @ vec.T).toarray().ravel()
+        if popularity is not None and len(popularity) and popularity.max() > 0:
+            n = min(len(popularity), len(sim))
+            boost = np.zeros_like(sim)
+            boost[:n] = np.log1p(popularity[:n]) / np.log1p(popularity.max())
+            sim = np.where(sim > 0, sim * (0.85 + 0.15 * boost), 0.0)
+        k = min(k, int((sim > 0).sum()))
+        if k == 0:
+            return []
+        top = np.argpartition(-sim, k - 1)[:k]
+        top = top[np.argsort(-sim[top], kind="stable")]
+        return [int(self.movie_ids[r]) for r in top]
+
     def canonical_genre(self, name: str) -> str | None:
         j = self._genre_col.get(name.strip().lower())
         return None if j is None else self.genre_list[j]

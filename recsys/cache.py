@@ -26,8 +26,17 @@ class Cache(Protocol):
 
 
 class MemoryCache:
-    def __init__(self) -> None:
+    def __init__(self, sweep_at: int = 50_000) -> None:
         self._data: dict[str, tuple[Any, float | None]] = {}
+        self._sweep_at = sweep_at
+
+    def _maybe_sweep(self) -> None:
+        """Drop expired keys once the dict grows, so a public demo can't grow it forever."""
+        if len(self._data) < self._sweep_at:
+            return
+        now = time.monotonic()
+        for k in [k for k, (_, exp) in self._data.items() if exp is not None and exp < now]:
+            del self._data[k]
 
     def _get(self, key: str) -> Any | None:
         item = self._data.get(key)
@@ -44,9 +53,11 @@ class MemoryCache:
         return None if v is None else json.loads(v)
 
     async def set_json(self, key: str, value: Any, ttl: int | None = None) -> None:
+        self._maybe_sweep()
         self._data[key] = (json.dumps(value), time.monotonic() + ttl if ttl else None)
 
     async def set_if_absent(self, key: str, ttl: int) -> bool:
+        self._maybe_sweep()
         if self._get(key) is not None:
             return False
         self._data[key] = ("1", time.monotonic() + ttl)
