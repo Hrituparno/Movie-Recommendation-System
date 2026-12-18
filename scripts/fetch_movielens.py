@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import ssl
 import sys
 import time
 import urllib.request
@@ -62,9 +63,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--no-model", action="store_true", help="skip prebuilding the model")
     ap.add_argument("--strict", action="store_true", help="exit 1 if the download fails (CI)")
+    ap.add_argument("--zip", type=Path, default=None, help="use an already downloaded archive")
     args = ap.parse_args(argv)
     s = Settings.from_env()
-    if s.ratings_path.exists() and s.links_path.exists() and not args.force:
+    if args.zip:
+        for p in extract(args.zip.read_bytes(), s):
+            logging.info("wrote %s", p)
+    elif s.ratings_path.exists() and s.links_path.exists() and not args.force:
         logging.info("%s and %s already present; skipping download", s.ratings_path, s.links_path)
     elif not download(args.url, s) and args.strict:
         return 1
@@ -82,17 +87,32 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _contexts() -> list[ssl.SSLContext]:
+    """Default trust store first, then certifi's bundle: some Python builds (e.g.
+    GitHub's setup-python) cannot verify files.grouplens.org with their own store.
+    Verification is never disabled."""
+    ctxs = [ssl.create_default_context()]
+    try:
+        import certifi
+
+        ctxs.append(ssl.create_default_context(cafile=certifi.where()))
+    except ImportError:
+        pass
+    return ctxs
+
+
 def _get(url: str, attempts: int = 3) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "movie-recsys-build/2 (+github.com/Hrituparno)"})
     last: Exception | None = None
     for i in range(attempts):
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310 (fixed https host)
-                return resp.read()
-        except Exception as exc:  # retried, then reported by the caller
-            last = exc
-            logging.warning("download attempt %d/%d failed: %r", i + 1, attempts, exc)
-            time.sleep(2 * (i + 1))
+        for ctx in _contexts():
+            try:
+                with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:  # noqa: S310
+                    return resp.read()
+            except Exception as exc:  # retried, then reported by the caller
+                last = exc
+        logging.warning("download attempt %d/%d failed: %r", i + 1, attempts, last)
+        time.sleep(2 * (i + 1))
     raise RuntimeError(f"could not download {url}: {last!r}")
 
 

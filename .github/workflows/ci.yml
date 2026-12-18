@@ -57,7 +57,13 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python -m scripts.fetch_movielens --no-model --strict 2>&1 | tee fetch.log
+          # curl uses the runner's system CA store; Python falls back to certifi
+          if curl -fsSL --retry 3 -o ml.zip https://files.grouplens.org/datasets/movielens/ml-latest-small.zip 2>curl.err; then
+            python -m scripts.fetch_movielens --no-model --zip ml.zip 2>&1 | tee fetch.log
+          else
+            cat curl.err | tee fetch.log
+            python -m scripts.fetch_movielens --no-model --strict 2>&1 | tee -a fetch.log
+          fi
       - name: Evaluate and compare with eval/baseline.json
         shell: bash
         run: |
