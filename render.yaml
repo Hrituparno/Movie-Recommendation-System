@@ -1,0 +1,19 @@
+# Render Blueprint: one free web service that serves the API and the demo page.
+# MovieLens "latest-small" ratings + links are downloaded at build time
+# (MovieLens data may not be redistributed, so it is not committed).
+services:
+  - type: web
+    name: movie-recommendation-system
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: pip install -r requirements.txt && python -m scripts.fetch_movielens
+    startCommand: uvicorn --factory recsys.api.app:create_app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      # Optional: TMDB key for embedded trailers + posters. Set it in the dashboard.
+      - key: RECSYS_TMDB_API_KEY
+        sync: false

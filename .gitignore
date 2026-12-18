@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+*.egg-info/
+build/
+dist/
+# generated / downloaded data (movies.csv is tracked)
+data/ratings.csv
+data/*.tmp
+eval/results*.json
+.ipynb_checkpoints/
+data/links.csv

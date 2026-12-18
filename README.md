@@ -1,3 +1,353 @@
-# Movie-Recommendation-System
-Movie Recommendation system gives search movies and its recommendation please download the movies.csv and rating.csv for this i have put this two csv files 
-this is the link over here https://www.kaggle.com/code/zjzhao1002/movie-recommendation-system-v2/input?select=ratings.csv
+# Movie Recommendation Service
+
+A two-stage movie recommender with real-time event ingestion, Redis caching, graceful
+degradation and a reproducible offline evaluation harness. It is built on the
+[MovieLens 25M](https://grouplens.org/datasets/movielens/) catalog (62,423 titles).
+
+**Live demo:** https://movie-recommendation-system-dl7j.onrender.com It runs on Render's free tier, so the first
+visit after a quiet spell takes about a minute while the server wakes up.
+
+The project began as a notebook (kept in [`notebooks/`](notebooks/)). The notebook ran
+TF-IDF title/genre search plus a "users who liked this also liked" score for a single
+seed title. Its title cleaning and genre TF-IDF features carry over into
+`recsys/data/loader.py` and `recsys/store/catalog.py`. Everything else is now a typed,
+tested service.
+
+---
+
+## Architecture
+
+```
+                         ┌──────────────────────────── API process (FastAPI) ─────────────────────────────┐
+ GET /v1/recommendations │                                                                                 │
+ ───────────────────────►│  cache lookup  rec:{user}:v{ver}:{genre}:{limit}  ──hit──► response             │
+                         │      │ miss                                                                     │
+                         │      ▼                                                                          │
+                         │  profile = base (offline index) ⊕ delta (profile store)                         │
+                         │      │                                                                          │
+                         │      ├─ no positive history ──► COLD START                                      │
+                         │      │      onboarding genres ⊗ time-decayed trending ─────────► source=cold_start
+                         │      ▼                                                                          │
+                         │  STAGE 1  candidate_generator  (~2 ms)                                          │
+                         │    • co-occurrence: Σ top-K item-item cosine neighbours of recent positives     │
+                         │    • content: user embedding · item embeddings (genre TF-IDF + decade)          │
+                         │    • cold items: newly added, zero-interaction titles via content similarity    │
+                         │    • excludes seen / skipped; optional genre filter  ──► 100 candidates         │
+                         │      ▼                                                                          │
+                         │  STAGE 2  ranker  ── 50 ms budget (asyncio.wait_for on a thread pool) ──┐       │
+                         │    score = w₁·similarity + w₂·recency + w₃·rating_confidence             │       │
+                         │          + w₄·genre_affinity                                             │       │
+                         │    MMR re-rank + franchise rules (no sequel back-to-back, ≤2 per series) │       │
+                         │      │ ok                                         timeout / exception    │       │
+                         │      ▼                                                   ▼               │       │
+                         │  cache.set(TTL) ──► source=personalized     cached genre trending ──► source=fallback_trending
+                         └─────────────────────────────────────────────────────────────────────────────────┘
+ POST /v1/events                 │ validate (pydantic) → SET NX idem:{event_id} → XADD
+ ───────────────────────────────►│ duplicate event_id → 200 {"status":"duplicate"}, nothing enqueued
+                                 ▼
+                    ┌──────── Redis ────────┐          ┌──────────── worker process ─────────────┐
+                    │ stream  recsys:events │─────────►│ XREADGROUP → dedupe processed:{event_id} │
+                    │ profile:{user} (JSON) │◄─────────│ update seen/skipped/positives/affinity   │
+                    │ ver:{user}  rec:*     │◄─────────│ rating|skip → INCR ver:{user} (invalidate)│
+                    │ trending:{genre}      │          │ XACK                                     │
+                    └───────────────────────┘          └──────────────────────────────────────────┘
+       No RECSYS_REDIS_URL → in-memory cache + profile store, and an in-process asyncio queue/worker.
+```
+
+### Layout
+
+```
+recsys/
+  config.py                 env-driven Settings (RECSYS_*), no secrets or absolute paths
+  domain.py                 Interaction, Candidate, ScoredItem, UserProfile, enums
+  bootstrap.py              loads catalog + interactions, builds the offline index
+  container.py              wires Redis or in-memory backends into the services
+  cache.py                  async Cache (Redis / memory), key helpers
+  data/loader.py            movies.csv + MovieLens ratings.csv loading, franchise keys
+  data/synthetic.py         deterministic synthetic interaction log (see "Data")
+  store/catalog.py          content embeddings, title TF-IDF, add_movie() for cold items
+  store/interactions.py     co-occurrence top-K, popularity, Bayesian ratings, trending, base profiles
+  store/profiles.py         online profile deltas (Redis / memory)
+  services/candidate_generator.py   stage 1
+  services/ranker.py                stage 2 scoring
+  services/diversity.py             MMR + franchise / near-duplicate rules
+  services/trending.py              time-decayed trending + cold-start blend
+  services/recommender.py           pure synchronous pipeline (used by API and eval)
+  services/serving.py               cache, timeout budget, fallback
+  events/queue.py           Redis Streams queue + in-process asyncio queue
+  events/processor.py       event → profile update + cache invalidation
+  events/worker.py          standalone worker entrypoint
+  api/app.py, api/schemas.py
+eval/run_eval.py            offline evaluation (time-based holdout)
+eval/benchmark_latency.py   p50/p95 latency, cache cold vs warm
+scripts/seed.py             writes sample data
+tests/                      unit + integration tests (memory and fake-Redis backends)
+```
+
+---
+
+## Quick start
+
+### Docker (API + worker + Redis + seeded data)
+
+```bash
+docker compose up --build
+curl localhost:8000/v1/health
+```
+
+`seed` writes a synthetic `ratings.csv` into a volume (it skips this if the file
+already exists). `api` loads it and publishes trending lists to Redis. `worker` then
+consumes the event stream.
+
+### Local
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+uvicorn --factory recsys.api.app:create_app --reload          # in-memory mode, no Redis needed
+# with Redis and a separate worker:
+export RECSYS_REDIS_URL=redis://localhost:6379/0 RECSYS_EMBEDDED_WORKER=false
+uvicorn --factory recsys.api.app:create_app &
+python -m recsys.events.worker
+```
+
+All settings are environment variables; see [`.env.example`](.env.example).
+
+---
+
+## Live demo page
+
+`GET /` serves a single-page demo (`recsys/web/index.html`, no build step) on top of the same API.
+Visitors can:
+
+- start as a brand-new guest (id kept in their browser) and get **cold-start** picks,
+  then pick genres for onboarding;
+- search titles (the original notebook's TF-IDF title search) and rate them 1–5★, or
+  skip them. Each action is a `POST /v1/events`, and the list turns **personalized**
+  within a second;
+- explore as an existing MovieLens user;
+- open "Why this?" on any card for the score breakdown, and see the source label and
+  latency per request;
+- watch a title's **trailer**. With `RECSYS_TMDB_API_KEY` set, the official YouTube
+  trailer is found via TMDB and plays inside the page (youtube-nocookie embed), and
+  posters appear on the cards. Without a key, the button opens a YouTube search for
+  the title's official trailer. Only trailers are linked; the site never hosts or
+  streams films.
+
+Extra endpoints behind the page: `GET /v1/movies/search?q=`, `GET /v1/movies/{id}` (with
+trailer info), `GET /v1/users/{id}/profile`, `GET /v1/genres`, `GET /v1/demo/users`.
+
+### Deploying (Render, free)
+
+`render.yaml` describes one free web service. The build runs
+`python -m scripts.fetch_movielens`, which downloads the **MovieLens latest-small**
+ratings (100k ratings, 610 users) and `links.csv` from GroupLens. They're fetched
+during the build, not committed, because the MovieLens licence doesn't allow
+redistribution. If the download fails, the service falls back to synthetic data, and
+`/v1/health` → `store.data_source` says which dataset is live. To enable embedded
+trailers and posters, get a free API key at themoviedb.org and set
+`RECSYS_TMDB_API_KEY` in the Render dashboard (never commit it).
+
+## Data
+
+`data/movies.csv` (MovieLens 25M catalog) is in the repo. The 25M-row `ratings.csv` is
+not. Put the real file at `data/ratings.csv` (or set `RECSYS_RATINGS_PATH`) and the
+service and eval use it. `RECSYS_MAX_USERS` subsamples users on a small machine.
+
+Without a ratings file, a **deterministic synthetic log** (`recsys/data/synthetic.py`)
+is generated on top of the real catalog. It has Zipf popularity, latent taste clusters
+with cluster-specific "cult" titles, franchise binge-watching, and timestamps. These
+give each strategy something real to find. The synthetic numbers are good for
+comparing strategies and catching regressions. They say nothing about real-world
+quality: **re-run the eval on real MovieLens data before quoting results.**
+
+---
+
+## API
+
+### `GET /v1/recommendations/{user_id}?limit=10&genre=Comedy`
+
+```bash
+curl "localhost:8000/v1/recommendations/42?limit=2"
+```
+Real response from the seeded synthetic data:
+```json
+{
+  "user_id": "42",
+  "source": "personalized",
+  "items": [
+    {
+      "movie_id": 91634,
+      "title": "G.I. Joe: The Revenge of Cobra (1984)",
+      "genres": ["Action", "Animation"],
+      "score": 0.6907,
+      "breakdown": {"similarity": 0.6657, "recency": 0.1575, "rating_confidence": 0.8189,
+                    "genre_affinity": 0.7975, "mmr_penalty": 0.0}
+    },
+    {
+      "movie_id": 117877,
+      "title": "The Rabbi's Cat (Le chat du rabbin) (2011)",
+      "genres": ["Adventure", "Animation"],
+      "score": 0.6717,
+      "breakdown": {"similarity": 0.6135, "recency": 0.5484, "rating_confidence": 0.7767,
+                    "genre_affinity": 0.8059, "mmr_penalty": 0.4962}
+    }
+  ],
+  "latency": {"total_ms": 5.26, "cache_hit": false, "candidate_ms": 2.37, "rank_ms": 2.742, "candidates": 100}
+}
+```
+
+`source` is one of `personalized`, `cold_start` or `fallback_trending`. Cold-start items
+carry a `{genre_match, trending}` breakdown instead. Null fields (such as `genre` when no
+filter is given) are omitted. When the ranker blows the budget,
+the response includes `"timed_out": true`. An unknown `genre` returns `422`.
+
+### `POST /v1/events`
+
+```bash
+curl -X POST localhost:8000/v1/events -H 'content-type: application/json' -d '{
+  "event_id": "c0ffee-0001", "user_id": "42", "movie_id": 2054,
+  "event_type": "rating", "rating": 4.5
+}'
+# 202 {"event_id":"c0ffee-0001","status":"accepted"}
+# same event_id again -> 200 {"event_id":"c0ffee-0001","status":"duplicate"}
+```
+
+| event_type | effect on profile                                   | invalidates cache |
+|------------|-----------------------------------------------------|-------------------|
+| `view`     | marks watched (excluded), positive seed, +affinity  | no (filtered on read) |
+| `click`    | +½ affinity                                         | no                |
+| `skip`     | excluded, −affinity                                 | **yes**           |
+| `rating`   | watched; seed if ≥ 4; affinity += rating − mean     | **yes**           |
+
+`rating` must be present only for `event_type=rating` (0.5–5.0). Unknown fields or
+movie ids return `422`. Idempotency works at two layers: `SET NX` on ingest, and a
+`processed:{event_id}` check in the worker, because streams deliver at least once.
+
+### `PUT /v1/users/{user_id}/preferences`
+
+Stores onboarding genres for cold-start users: `{"genres": ["Sci-Fi", "Animation"]}`.
+
+### `GET /v1/health`
+
+Reports the catalog/index status, Redis `ok | down | not_configured`, and the queue
+backend and depth. Returns `503` when Redis is configured but unreachable.
+
+---
+
+## Ranking details
+
+| signal | definition |
+|---|---|
+| similarity | 0.7 · normalised co-occurrence score + 0.3 · content cosine |
+| recency | `exp(−ln2 · age_years / 15)` on release year |
+| rating_confidence | Bayesian mean rating (prior weight 20), mapped to [0, 1]. Unrated titles sit at the global mean instead of 0 |
+| genre_affinity | cosine(user genre affinity, item genres), mapped to [0, 1] |
+
+Default weights are `0.60 / 0.05 / 0.20 / 0.15`. They came from a small grid on a
+synthetic seed (7) different from the one reported below (42). Recency barely matters
+on synthetic data because the generator has no release-date effect. Re-tune on real
+data via the `RECSYS_W_*` variables.
+
+Diversity uses MMR (`λ = 0.75`) on `max(content cosine, title TF-IDF cosine)` with
+three hard rules:
+
+1. The same franchise never appears back to back.
+2. At most 2 titles per franchise. This cap is relaxed only if the list can't be
+   filled otherwise; rule 1 is never relaxed.
+3. Titles count as one franchise when the title heuristic (`Toy Story 2` → `toy
+   story`, `Harry Potter and the …` → `harry potter`), a multi-word key prefix, or
+   title cosine ≥ 0.6 links them.
+
+---
+
+## Tests
+
+```bash
+pytest -q          # 40 tests, ~12 s
+ruff check .
+```
+
+Integration tests run every API test against **both** backends: in-memory with the
+in-process queue, and fakeredis with Redis Streams. Coverage includes:
+
+- cold-start users (trending blend, onboarding genres, genre filter, exclusions) and
+  cold-start items (a newly added zero-interaction title retrieved via the content
+  route and scored with a prior)
+- duplicate `event_id` → `200 duplicate`, profile updated exactly once; worker
+  redelivery dedupe
+- the diversity rules (franchise keys, cap relaxation, near-duplicate titles,
+  property check over 40 users' API responses)
+- a ranker forced past the 50 ms budget → `fallback_trending`, genre-matched, served
+  from the cached trending lists, never a 500, and fallbacks not cached
+- cache hit/miss, invalidation on skip/rating, seen-filtering of cached lists,
+  request validation, health
+
+---
+
+## Offline evaluation
+
+```bash
+python -m eval.run_eval                                    # synthetic, seed 42
+python -m eval.run_eval --ratings data/ratings.csv --max-users 20000 --json eval/results.json
+```
+
+The holdout is time-based: each user's interactions are sorted by timestamp, and the
+**last 5** are held out (users need ≥ 5 training interactions). Relevant items are
+held-out titles rated ≥ 4. Co-occurrence, popularity, trending and rating priors are
+built from the training split only.
+
+<!-- EVAL_TABLE_START -->
+Measured on synthetic data (2,000 users, seed 42, 1,883 users evaluated), 2-core
+x86_64 sandbox. **Replace these numbers with a run on real MovieLens data.**
+
+| Strategy | Recall@20 | NDCG@10 | Coverage (catalog) | Coverage (active items) | Consecutive same-franchise | ms/user |
+|---|---:|---:|---:|---:|---:|---:|
+| Popularity baseline | 0.0606 | 0.0255 | 0.06% | 1.00% | 0.00% | 0.01 |
+| Candidate generator only | 0.3113 | 0.1767 | 2.45% | 38.08% | 1.00% | 1.33 |
+| Two-stage + diversity re-rank | 0.3087 | 0.1746 | 2.42% | 37.68% | 0.00% | 2.55 |
+<!-- EVAL_TABLE_END -->
+
+Reading the table: retrieval accounts for almost all of the lift over popularity
+(~5×). The re-ranking stage costs under 1% relative Recall@20 and in exchange removes
+every back-to-back sequel. That is the expected trade for a diversity stage. "Coverage
+(catalog)" is measured against all 62k titles; "active items" counts only titles with
+at least one training interaction.
+
+---
+
+## Latency benchmark
+
+```bash
+python -m eval.benchmark_latency                                  # in-process, in-memory cache
+python -m eval.benchmark_latency --redis-url redis://localhost:6379/0
+python -m eval.benchmark_latency --url http://localhost:8000      # against docker compose
+```
+
+The cold pass is each user's first request (a cache miss); the warm pass repeats the
+same requests 3×. "Server" columns are the service's own `latency.total_ms`.
+
+<!-- LATENCY_TABLE_START -->
+Measured over HTTP against a local uvicorn API, a standalone worker and Redis 7. 300
+known + 50 cold-start users, `limit=10`, 2-core sandbox. **Replace with your own run.**
+
+| Cache | Requests | Hit rate | p50 (ms) | p95 (ms) | p99 (ms) | server p50 (ms) | server p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| cold | 350 | 0% | 4.01 | 4.64 | 5.37 | 3.06 | 3.54 |
+| warm | 1050 | 100% | 1.04 | 1.27 | 1.77 | 0.29 | 0.36 |
+<!-- LATENCY_TABLE_END -->
+
+---
+
+## Known limitations / next steps
+
+- The offline index (co-occurrence, trending) is built at process start. Online events
+  update user profiles but not item-item statistics. Rebuild periodically or move
+  to an incremental co-occurrence store.
+- One worker per stream is assumed for profile read-modify-write. To scale out,
+  partition the stream by `user_id` or use a Lua/`WATCH` update.
+- A thread that blows the timeout keeps running in the background until it finishes.
+  The bounded thread pool caps the damage, but a process-level ranker pool would give
+  hard cancellation.
+- The content embedding uses only genres and decade. Adding plot/tag embeddings
+  (e.g. MovieLens genome tags) would sharpen cold-item retrieval.
