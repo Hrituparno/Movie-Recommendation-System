@@ -1,0 +1,12 @@
+{
+  "data": "ratings.csv (610 users)",
+  "users": 542,
+  "holdout": 5,
+  "source": "CI run 50347913336 (commit 4c6f765), MovieLens latest-small, tuned defaults",
+  "results": {
+    "Popularity baseline": {"recall@20": 0.0845, "ndcg@10": 0.0396, "coverage": 0.0027, "coverage_active": 0.018, "consecutive_same_franchise": 0.0037},
+    "ALS only": {"recall@20": 0.1738, "ndcg@10": 0.0685, "coverage": 0.0191, "coverage_active": 0.1277, "consecutive_same_franchise": 0.0062},
+    "Candidate generator only": {"recall@20": 0.1981, "ndcg@10": 0.0850, "coverage": 0.0251, "coverage_active": 0.1678, "consecutive_same_franchise": 0.0088},
+    "Two-stage + diversity re-rank": {"recall@20": 0.1974, "ndcg@10": 0.0805, "coverage": 0.0232, "coverage_active": 0.1551, "consecutive_same_franchise": 0.0}
+  }
+}

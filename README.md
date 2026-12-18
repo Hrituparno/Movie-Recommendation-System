@@ -193,7 +193,7 @@ every pull request:
 - the offline eval **and the tuning search** on real MovieLens latest-small data, with
   the result tables (and any errors) in the run's public summary and as an artifact. If
   `eval/baseline.json` exists, a drop of more than 5% in Recall@20 or NDCG@10 fails the
-  build. Save a good run's `eval-results.json` there to turn the check on;
+  build. Save a good run's `eval-results.json` there to turn the check on. The baseline from the tuned defaults is committed, so the check is active;
 - a Docker build and smoke test of the image.
 
 ## Data
@@ -450,34 +450,34 @@ built from the training split only.
 
 <!-- EVAL_TABLE_START -->
 **Real data: MovieLens latest-small** (610 users, 100,836 ratings; 542 users with a
-positive in their last 5), from the CI run on 18 Dec 2026.
-
-Before tuning (the defaults at the time; tuning is shown below):
+positive in their last 5). Current tuned defaults, CI run of 18 Dec 2026; these numbers
+are also the regression baseline in `eval/baseline.json`.
 
 | Strategy | Recall@20 | NDCG@10 | Coverage (catalog) | Coverage (active items) | Consecutive same-franchise |
 |---|---:|---:|---:|---:|---:|
 | Popularity baseline | 0.0845 | 0.0396 | 0.27% | 1.80% | 0.37% |
 | ALS only | 0.1738 | 0.0685 | 1.91% | 12.77% | 0.62% |
-| Candidate generator only (3 retrievers) | 0.1947 | 0.0796 | 2.46% | 16.47% | 0.77% |
-| Two-stage + diversity re-rank | 0.1847 | 0.0819 | 2.24% | 14.99% | 0.00% |
+| Candidate generator only (3 retrievers blended) | 0.1981 | 0.0850 | 2.51% | 16.78% | 0.88% |
+| **Two-stage + diversity re-rank (served)** | **0.1974** | **0.0805** | 2.32% | 15.51% | **0.00%** |
 
-Tuning (`eval/tune.py`, 99 configurations scored on the validation split) then changed
-the full pipeline's numbers on the untouched test split:
+Effect of tuning on the full pipeline, on the untouched test split:
 
 | Two-stage pipeline | Recall@20 | NDCG@10 |
 |---|---:|---:|
 | Before tuning | 0.1847 | 0.0819 |
-| **Tuned (current defaults)** | **0.1973** | 0.0804 |
+| Tuned (current defaults) | 0.1974 | 0.0805 |
 <!-- EVAL_TABLE_END -->
 
 Reading the tables: every personalised strategy beats popularity by more than 2× on
-Recall@20. Blending three retrievers beats any one of them alone. Before tuning, the
-ranking stage gave up some recall for ordering (higher NDCG) and diversity. The tuned
-weights put more trust in stage-1 similarity (0.79). This lifted Recall@20 6.8% above the
-untuned pipeline and past the candidate generator alone, with NDCG@10 within 2% and still
-no back-to-back sequels. The tuner also turned on the user-tag text features (weight
-0.15). "Coverage (catalog)" is measured against all 62k titles; "active items" counts
-only titles with at least one training interaction. Numbers from a different split or
+Recall@20. Blending three retrievers beats any one of them alone. Tuning lifted the
+served pipeline's Recall@20 by 6.9%, with NDCG@10 about level; the tuner also turned on
+the user-tag text features (weight 0.15). The final ranking and diversity stage now
+costs almost nothing in recall against the blended candidates, but somewhat more in
+NDCG@10 (0.0805 vs 0.0850). In exchange, no list ever shows two films from the same
+series back to back, against 0.88% of adjacent pairs without it. A learned ranker
+(LightGBM on the same features) is the natural next step to close that NDCG gap.
+"Coverage (catalog)" is measured against all 62k titles; "active items" counts only
+titles with at least one training interaction. Numbers from a different split or
 dataset are not comparable with these.
 
 ---
