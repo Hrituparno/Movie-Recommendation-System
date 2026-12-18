@@ -241,7 +241,13 @@ function posterStyle(title) {
   const h = hue(title);
   return `background: linear-gradient(160deg, hsl(${h} 45% 32%), hsl(${(h + 50) % 360} 50% 12%));`;
 }
-function cleanTitle(t) { return t.replace(/\s*\(\d{4}\)\s*$/, ""); }
+// "Dark Knight, The (2008)" -> "The Dark Knight"
+function cleanTitle(t) {
+  t = t.replace(/\s*\(\d{4}\)\s*$/, "");
+  const m = t.match(/^(.*?), (The|A|An|Les|La|Le|L'|Il|Das|Der|Die|El)(\s*\(.*\))?$/);
+  return m ? `${m[2]}${m[2].endsWith("'") ? "" : " "}${m[1]}${m[3] || ""}` : t;
+}
+function fullTitle(t) { const y = year(t); return y ? `${cleanTitle(t)} (${y})` : cleanTitle(t); }
 function year(t) { const m = t.match(/\((\d{4})\)\s*$/); return m ? m[1] : ""; }
 
 // ------------------------------------------------------------------ status
@@ -268,7 +274,7 @@ async function loadProfile() {
   chosenGenres = new Set(p.onboarding_genres);
   document.querySelectorAll("#genres .chip").forEach(c => c.classList.toggle("on", chosenGenres.has(c.dataset.g)));
   $("#likes").innerHTML = p.recent_likes.length
-    ? p.recent_likes.map(m => `<span class="chip on" title="${esc(m.genres.join(", "))}">${esc(m.title)}</span>`).join("")
+    ? p.recent_likes.map(m => `<span class="chip on" title="${esc(m.genres.join(", "))}">${esc(fullTitle(m.title))}</span>`).join("")
     : `<span class="muted">Nothing yet. Rate a movie 4★ or more.</span>`;
   $("#counts").textContent = `${p.seen_count} seen · ${p.skipped_count} skipped`;
 }
@@ -310,7 +316,7 @@ $("#q").addEventListener("input", (e) => {
     const res = await api(`/v1/movies/search?q=${encodeURIComponent(q)}&limit=6`);
     $("#results").innerHTML = res.length ? res.map(m => `
       <div class="result" data-id="${m.movie_id}">
-        <div class="t">${esc(m.title)}</div>
+        <div class="t">${esc(fullTitle(m.title))}</div>
         <div class="muted">${esc(m.genres.join(" · ") || "—")}</div>
         <div class="row" style="margin-top:6px; justify-content:space-between">
           <span class="stars" aria-label="Rate">${[1,2,3,4,5].map(n => `<button data-rate="${n}" title="${n} star${n>1?"s":""}">★</button>`).join("")}</span>
@@ -352,7 +358,7 @@ async function loadRecs() {
     const bars = Object.entries(it.breakdown).filter(([k]) => LABELS[k]).map(([k, v]) =>
       `<div class="bar"><span>${LABELS[k]}</span><i style="--w:${Math.round(Math.max(0, Math.min(1, v)) * 100)}%"></i><span>${v.toFixed(2)}</span></div>`).join("");
     return `
-    <article class="movie" data-id="${it.movie_id}" data-title="${esc(it.title)}">
+    <article class="movie" data-id="${it.movie_id}" data-title="${esc(fullTitle(it.title))}">
       <div class="poster noimg" style="${posterStyle(it.title)}">
         <span class="rank">#${i + 1}</span>
         <div class="ph">${esc(cleanTitle(it.title))}</div>

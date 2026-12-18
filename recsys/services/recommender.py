@@ -49,7 +49,14 @@ class Recommender:
 
     def cold_start(self, profile: UserProfile, limit: int, genre: str | None) -> list[ScoredItem]:
         pool = self.trending.cold_start(profile, limit * 3, genre, self.settings.cold_start_genre_weight)
-        return enforce_no_consecutive(pool, self.catalog)[:limit]
+        # same franchise rules as the personalised path (no back-to-back, <= N per series)
+        return mmr_rerank(
+            pool,
+            self.catalog,
+            k=limit,
+            lambda_=0.95,
+            max_per_franchise=self.settings.max_per_franchise,
+        )
 
     def generate_candidates(self, profile: UserProfile, genre: str | None) -> list[Candidate]:
         return self.candidates.generate(profile, genre=genre)

@@ -60,3 +60,12 @@ def test_cold_item_surfaces_through_content_route(recommender):
     item = next(s for s in scored if s.movie_id == new_id)
     assert item.breakdown["rating_confidence"] > 0  # prior, not zero
     assert item.breakdown["similarity"] > 0
+
+
+def test_cold_start_list_obeys_franchise_rules(shared_recommender):
+    cat = shared_recommender.catalog
+    for genres in ([], ["Fantasy"], ["Animation"], ["Action", "Adventure"]):
+        res = shared_recommender.recommend(UserProfile("fr", onboarding_genres=genres), limit=20)
+        keys = [cat.meta(i.movie_id).franchise for i in res.items]
+        assert all(not a or a != b for a, b in zip(keys, keys[1:]))
+        assert max((keys.count(k) for k in set(keys) if k), default=0) <= 2

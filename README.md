@@ -4,7 +4,7 @@ A two-stage movie recommender with real-time event ingestion, Redis caching, gra
 degradation and a reproducible offline evaluation harness. It is built on the
 [MovieLens 25M](https://grouplens.org/datasets/movielens/) catalog (62,423 titles).
 
-**Live demo:** _link added after the first deploy_. It runs on Render's free tier, so the first
+**Live demo:** https://movie-recommendation-system-dl7j.onrender.com It runs on Render's free tier, so the first
 visit after a quiet spell takes about a minute while the server wakes up.
 
 The project began as a notebook (kept in [`notebooks/`](notebooks/)). The notebook ran
