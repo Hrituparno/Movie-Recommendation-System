@@ -337,13 +337,14 @@ profiles expire 30 days after their last write.
 
 | signal | definition |
 |---|---|
-| similarity | 0.5 · co-occurrence + 0.3 · ALS score + 0.2 · content cosine, each normalised (`RECSYS_SIM_MIX_*`) |
+| similarity | 0.4 · co-occurrence + 0.3 · ALS score + 0.3 · content cosine, each normalised (`RECSYS_SIM_MIX_*`, tuned) |
 | recency | `exp(−ln2 · age_years / 15)` on release year |
 | rating_confidence | Bayesian mean rating (prior weight 20) minus an uncertainty term of 1/√(n+1) stars, mapped to [0, 1]. Unrated titles score below almost every rated one, so "unknown" never beats "known good" |
 | genre_affinity | cosine(user genre affinity, item genres), mapped to [0, 1] |
 
-Default weights are `0.60 / 0.05 / 0.20 / 0.15`. Retune them with `eval/tune.py` (below),
-which CI runs on real data for every push.
+Default weights are `0.786 / 0.029 / 0.125 / 0.06` (similarity / recency / rating
+confidence / genre affinity). They were tuned on real MovieLens data with `eval/tune.py`
+(below), which CI reruns on every push.
 
 Stage 1 fills the 100-candidate pool from three routes: co-occurrence (50%, top 200
 neighbours per title), ALS (30%) and content (20%). All three draw only from titles with
@@ -360,8 +361,9 @@ compiled library). Set `RECSYS_ALS_FACTORS=0` to turn it off.
 
 **Content** is genres plus decade, and optionally free text: MovieLens user tags
 (`tags.csv`, downloaded with the ratings) and TMDB plot overviews, as TF-IDF reduced to
-32 dimensions by SVD. The text part is off by default (`RECSYS_CONTENT_TEXT_WEIGHT=0`);
-the tuner tries 0, 0.15 and 0.3 and keeps it only if validation improves.
+32 dimensions by SVD, weight 0.15 (`RECSYS_CONTENT_TEXT_WEIGHT`). The tuner tried 0, 0.15
+and 0.3, and 0.15 won on validation. Without a tags or TMDB file the weight has no
+effect.
 
 Stages 1 and 2 run together in a bounded thread pool, under one time budget
 (`RECSYS_PIPELINE_TIMEOUT_MS`, default 50 ms; `render.yaml` sets 400 ms for the free
@@ -447,22 +449,36 @@ held-out titles rated ≥ 4. Co-occurrence, popularity, trending and rating prio
 built from the training split only.
 
 <!-- EVAL_TABLE_START -->
-Measured on synthetic data (2,000 users, seed 42, 1,883 users evaluated), 2-core
-x86_64 sandbox. **Replace these numbers with a run on real MovieLens data.**
+**Real data: MovieLens latest-small** (610 users, 100,836 ratings; 542 users with a
+positive in their last 5), from the CI run on 18 Dec 2026.
 
-| Strategy | Recall@20 | NDCG@10 | Coverage (catalog) | Coverage (active items) | Consecutive same-franchise | ms/user |
-|---|---:|---:|---:|---:|---:|---:|
-| Popularity baseline | 0.0606 | 0.0255 | 0.06% | 1.00% | 0.00% | 0.01 |
-| Candidate generator only | 0.3113 | 0.1767 | 2.43% | 37.83% | 1.00% | 0.97 |
-| Two-stage + diversity re-rank | 0.3139 | 0.1755 | 2.32% | 36.08% | 0.00% | 1.90 |
+Before tuning (the defaults at the time; tuning is shown below):
+
+| Strategy | Recall@20 | NDCG@10 | Coverage (catalog) | Coverage (active items) | Consecutive same-franchise |
+|---|---:|---:|---:|---:|---:|
+| Popularity baseline | 0.0845 | 0.0396 | 0.27% | 1.80% | 0.37% |
+| ALS only | 0.1738 | 0.0685 | 1.91% | 12.77% | 0.62% |
+| Candidate generator only (3 retrievers) | 0.1947 | 0.0796 | 2.46% | 16.47% | 0.77% |
+| Two-stage + diversity re-rank | 0.1847 | 0.0819 | 2.24% | 14.99% | 0.00% |
+
+Tuning (`eval/tune.py`, 99 configurations scored on the validation split) then changed
+the full pipeline's numbers on the untouched test split:
+
+| Two-stage pipeline | Recall@20 | NDCG@10 |
+|---|---:|---:|
+| Before tuning | 0.1847 | 0.0819 |
+| **Tuned (current defaults)** | **0.1973** | 0.0804 |
 <!-- EVAL_TABLE_END -->
 
-Reading the table: retrieval accounts for almost all of the lift over popularity
-(~5×). The ranking stage now edges past candidates-only on Recall@20 (0.314 vs 0.311),
-with NDCG@10 about level, while removing every back-to-back sequel. It overtook candidates-only once
-unrated titles stopped getting an inflated rating prior. "Coverage
-(catalog)" is measured against all 62k titles; "active items" counts only titles with
-at least one training interaction.
+Reading the tables: every personalised strategy beats popularity by more than 2× on
+Recall@20. Blending three retrievers beats any one of them alone. Before tuning, the
+ranking stage gave up some recall for ordering (higher NDCG) and diversity. The tuned
+weights put more trust in stage-1 similarity (0.79). This lifted Recall@20 6.8% above the
+untuned pipeline and past the candidate generator alone, with NDCG@10 within 2% and still
+no back-to-back sequels. The tuner also turned on the user-tag text features (weight
+0.15). "Coverage (catalog)" is measured against all 62k titles; "active items" counts
+only titles with at least one training interaction. Numbers from a different split or
+dataset are not comparable with these.
 
 ---
 
