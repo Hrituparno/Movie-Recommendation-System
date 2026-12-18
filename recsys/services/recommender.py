@@ -39,7 +39,9 @@ class Recommender:
             index,
             pool_size=settings.candidate_pool_size,
             content_share=settings.content_candidate_share,
+            als_share=settings.als_candidate_share,
             history_seed_items=settings.history_seed_items,
+            sim_mix=(settings.sim_mix_cooccurrence, settings.sim_mix_als, settings.sim_mix_content),
         )
         self.ranker = Ranker(catalog, index, settings.weights, settings.recency_half_life_years)
 

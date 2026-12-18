@@ -8,7 +8,7 @@ from redis.asyncio import Redis
 
 from recsys.cache import Cache, MemoryCache, RedisCache
 from recsys.config import Settings
-from recsys.data.loader import load_links
+from recsys.data.loader import load_links, load_tmdb
 from recsys.events.processor import EventProcessor
 from recsys.events.queue import EventQueue, InProcessQueue, RedisStreamQueue
 from recsys.services.recommender import Recommender
@@ -66,5 +66,13 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
         max_items_per_user=settings.max_items_per_user,
     )
     service = RecommendationService(recommender, cache, profiles, settings)
-    trailers = TrailerService(recommender.catalog, load_links(settings.links_path), settings.tmdb_api_key)
+    tmdb = load_tmdb(settings.tmdb_path)
+    prefetched = {
+        int(r.movieId): (r.youtube_key, r.poster_path)
+        for r in tmdb.itertuples(index=False)
+        if r.youtube_key or r.poster_path
+    }
+    trailers = TrailerService(
+        recommender.catalog, load_links(settings.links_path), settings.tmdb_api_key, prefetched=prefetched
+    )
     return Container(settings, recommender, cache, profiles, queue, processor, service, trailers, redis)

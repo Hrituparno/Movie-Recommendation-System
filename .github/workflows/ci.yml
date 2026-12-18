@@ -2,12 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**", "fix/**"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -23,10 +27,22 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: ruff format --check .
-      - run: pytest -q
+      - name: Tests
+        shell: bash
+        run: |
+          set -o pipefail
+          pytest -q 2>&1 | tee pytest.log
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Tests"; echo '```'; tail -n 25 pytest.log 2>/dev/null || echo "no log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s pytest.log ] && grep -qE "failed|error" pytest.log; then
+            tail -n 30 pytest.log | python -m eval.annotate "Test failures" error
+          fi
 
   eval:
-    name: Offline eval on MovieLens (real data)
+    name: Offline eval and tuning on MovieLens (real data)
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -38,16 +54,50 @@ jobs:
           cache-dependency-path: requirements.txt
       - run: pip install -r requirements.txt
       - name: Download MovieLens latest-small (not redistributed in the repo)
-        run: python -m scripts.fetch_movielens --no-model
-      - name: Evaluate and compare with eval/baseline.json
+        shell: bash
         run: |
+          set -o pipefail
+          # curl uses the runner's system CA store; Python falls back to certifi
+          if curl -fsSL --retry 3 -o ml.zip https://files.grouplens.org/datasets/movielens/ml-latest-small.zip 2>curl.err; then
+            python -m scripts.fetch_movielens --no-model --zip ml.zip 2>&1 | tee fetch.log
+          else
+            cat curl.err | tee fetch.log
+            python -m scripts.fetch_movielens --no-model --strict 2>&1 | tee -a fetch.log
+          fi
+      - name: Evaluate and compare with eval/baseline.json
+        shell: bash
+        run: |
+          set -o pipefail
           python -m eval.run_eval --ratings data/ratings.csv --json eval-results.json \
-            --baseline eval/baseline.json | tee -a "$GITHUB_STEP_SUMMARY"
+            --baseline eval/baseline.json 2>eval.err | tee eval.md
+          cat eval.md >> "$GITHUB_STEP_SUMMARY"
+          python -m eval.annotate "Offline eval on MovieLens (real data)" < eval.md
+      - name: Tune ranking on a validation split
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m eval.tune --ratings data/ratings.csv --json tuned.json 2>tune.err | tee tune.md
+          cat tune.md >> "$GITHUB_STEP_SUMMARY"
+          python -m eval.annotate "Ranking tuning on MovieLens (real data)" < tune.md
+      - name: Report errors
+        if: failure()
+        shell: bash
+        run: |
+          for f in fetch.log eval.err eval.md tune.err; do
+            if [ -s "$f" ]; then
+              { echo "### $f"; echo '```'; tail -n 40 "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+              tail -n 25 "$f" | python -m eval.annotate "$f" error
+            fi
+          done
+          true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: eval-results
-          path: eval-results.json
+          path: |
+            eval-results.json
+            tuned.json
+          if-no-files-found: ignore
 
   docker:
     name: Docker image builds and serves

@@ -26,6 +26,7 @@ from recsys.api.guards import (
 from recsys.api.metrics import Metrics
 from recsys.api.schemas import (
     ID_PATTERN,
+    BecauseOut,
     EventAck,
     EventIn,
     GuestOut,
@@ -190,6 +191,11 @@ def create_app(
                     genres=list(m.genres),
                     score=round(it.score, 4),
                     breakdown=it.breakdown,
+                    because=(
+                        BecauseOut(movie_id=it.because, title=cat.meta(it.because).title)
+                        if it.because is not None and it.because in cat
+                        else None
+                    ),
                 )
             )
         return RecommendationsOut(

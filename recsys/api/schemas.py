@@ -47,12 +47,18 @@ class PreferencesOut(BaseModel):
     ignored: list[str] = []
 
 
+class BecauseOut(BaseModel):
+    movie_id: int
+    title: str
+
+
 class RecommendedItem(BaseModel):
     movie_id: int
     title: str
     genres: list[str]
     score: float
     breakdown: dict[str, float]
+    because: BecauseOut | None = None  # "Because you liked <title>"
 
 
 class LatencyInfo(BaseModel):

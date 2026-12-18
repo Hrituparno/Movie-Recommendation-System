@@ -52,6 +52,7 @@ class TrailerService:
         tmdb_api_key: str = "",
         timeout: float = 3.0,
         cache_size: int = 5000,
+        prefetched: dict[int, tuple[str, str]] | None = None,
     ):
         self.catalog = catalog
         self.links = links
@@ -60,10 +61,12 @@ class TrailerService:
         self._cache: OrderedDict[int, TrailerInfo] = OrderedDict()
         self._cache_size = cache_size
         self._lock = threading.Lock()
+        # {movieId: (youtube_key, poster_path)} from data/tmdb.csv, built at deploy
+        self.prefetched = prefetched or {}
 
     @property
     def tmdb_enabled(self) -> bool:
-        return bool(self.key)
+        return bool(self.key) or bool(self.prefetched)
 
     # ------------------------------------------------------------------ http
     def _tmdb(self, path: str, **params: str) -> dict | None:
@@ -118,7 +121,11 @@ class TrailerService:
         imdb_id, tmdb_id = self.links.get(movie_id, (None, None))
         imdb_url = f"https://www.imdb.com/title/tt{imdb_id:07d}/" if imdb_id else None
         youtube_id = poster = None
-        if self.key:
+        pre = self.prefetched.get(movie_id)
+        if pre is not None:  # fetched at build time: no request needed now
+            youtube_id = pre[0] or None
+            poster = TMDB_IMG + pre[1] if pre[1] else None
+        elif self.key:
             if tmdb_id is None:
                 m = self.catalog.meta(movie_id)
                 params = {"query": display_title(m.title)}

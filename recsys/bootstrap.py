@@ -16,7 +16,7 @@ import scipy
 import sklearn
 
 from recsys.config import Settings
-from recsys.data.loader import load_movies, load_ratings
+from recsys.data.loader import load_movies, load_ratings, load_tags, load_tmdb
 from recsys.data.synthetic import generate_interactions
 from recsys.services.recommender import Recommender
 from recsys.store.catalog import Catalog
@@ -53,6 +53,12 @@ def build_index(settings: Settings, catalog: Catalog, interactions: pd.DataFrame
         rating_prior_strength=settings.rating_prior_strength,
         rating_uncertainty=settings.rating_uncertainty,
         history_seed_items=settings.history_seed_items,
+        neighbours_per_item=settings.neighbours_per_item,
+        als_factors=settings.als_factors,
+        als_iterations=settings.als_iterations,
+        als_reg=settings.als_reg,
+        als_alpha=settings.als_alpha,
+        als_max_interactions=settings.als_max_interactions,
     )
 
 
@@ -64,12 +70,20 @@ MODEL_SETTINGS = (
     "rating_prior_strength",
     "rating_uncertainty",
     "history_seed_items",
+    "neighbours_per_item",
+    "als_factors",
+    "als_iterations",
+    "als_reg",
+    "als_alpha",
+    "als_max_interactions",
+    "content_text_weight",
+    "content_text_dims",
     "max_users",
     "synthetic_if_missing",
     "synthetic_users",
     "synthetic_seed",
 )
-MODEL_FORMAT = 1
+MODEL_FORMAT = 2
 
 
 def _file_digest(path: Path) -> str:
@@ -89,6 +103,8 @@ def model_fingerprint(settings: Settings) -> str:
         "format": MODEL_FORMAT,
         "movies": _file_digest(settings.movies_path),
         "ratings": _file_digest(settings.ratings_path),
+        "tags": _file_digest(settings.tags_path),
+        "tmdb": _file_digest(settings.tmdb_path),
         "settings": {k: str(getattr(settings, k)) for k in MODEL_SETTINGS},
         "python": platform.python_version(),
         "numpy": np.__version__,
@@ -102,10 +118,39 @@ def model_fingerprint(settings: Settings) -> str:
 def _build(settings: Settings, interactions: pd.DataFrame | None) -> tuple[Catalog, InteractionIndex, str]:
     movies = load_movies(settings.movies_path)
     catalog = Catalog(movies)
+    attach_metadata(settings, catalog)
     if interactions is None:
         interactions = load_interactions(settings, movies)
     index = build_index(settings, catalog, interactions)
     return catalog, index, interactions.attrs.get("source", "custom")
+
+
+def attach_metadata(settings: Settings, catalog: Catalog) -> None:
+    """User tags + TMDB overviews as text features; TMDB collections as series."""
+    tags = load_tags(settings.tags_path)
+    tmdb = load_tmdb(settings.tmdb_path)
+    text = dict(tags)
+    for row in tmdb.itertuples(index=False):
+        if row.overview:
+            text[int(row.movieId)] = f"{text.get(int(row.movieId), '')} {row.overview}".strip()
+    collections = {
+        int(r.movieId): int(r.collection_id)
+        for r in tmdb.itertuples(index=False)
+        if not pd.isna(r.collection_id)
+    }
+    if text or collections:
+        catalog.attach_metadata(
+            text=text,
+            collections=collections,
+            text_weight=settings.content_text_weight,
+            text_dims=settings.content_text_dims,
+        )
+        log.info(
+            "metadata: %d titles with text (%d embedded), %d in TMDB collections",
+            len(text),
+            catalog.text_coverage,
+            len(collections),
+        )
 
 
 def save_model(settings: Settings, path: Path | None = None) -> Path:

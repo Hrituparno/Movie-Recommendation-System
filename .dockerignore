@@ -9,3 +9,5 @@ notebooks
 data/ratings.csv
 data/links.csv
 artifacts
+data/tags.csv
+data/tmdb.csv

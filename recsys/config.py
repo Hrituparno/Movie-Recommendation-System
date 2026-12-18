@@ -19,12 +19,12 @@ def _env(name: str, default: str) -> str:
 
 @dataclass(frozen=True)
 class RankerWeights:
-    # Picked with a small grid on a *different* synthetic seed (7) than the one
-    # reported in the README (42). Re-tune on real data.
-    similarity: float = 0.60
-    recency: float = 0.05
-    rating_confidence: float = 0.20
-    genre_affinity: float = 0.15
+    # Tuned on MovieLens latest-small with eval/tune.py (validation split, CI run
+    # of 18 Dec 2026); on the held-out test split Recall@20 rose 0.185 -> 0.197.
+    similarity: float = 0.786
+    recency: float = 0.029
+    rating_confidence: float = 0.125
+    genre_affinity: float = 0.06
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,12 @@ class Settings:
     model_path: Path = REPO_ROOT / "artifacts" / "model.pkl"
     # MovieLens links.csv (movieId,imdbId,tmdbId) used for trailer / poster lookup
     links_path: Path = REPO_ROOT / "data" / "links.csv"
+    # MovieLens tags.csv (user tags) and TMDB metadata (scripts.fetch_tmdb) feed
+    # optional text features; weight 0 keeps the content embedding genre + era
+    tags_path: Path = REPO_ROOT / "data" / "tags.csv"
+    tmdb_path: Path = REPO_ROOT / "data" / "tmdb.csv"
+    content_text_weight: float = 0.15  # tuned; no effect without tags/TMDB text
+    content_text_dims: int = 32
     # Optional TMDB credential (v3 API key or v4 read token) for embeddable
     # trailers and posters. Never commit it: set RECSYS_TMDB_API_KEY in the host.
     tmdb_api_key: str = ""
@@ -76,7 +82,19 @@ class Settings:
 
     # --- pipeline ---------------------------------------------------------
     candidate_pool_size: int = 100
-    content_candidate_share: float = 0.3  # share of the pool reserved for content route
+    content_candidate_share: float = 0.2  # share of the pool reserved for the content route
+    als_candidate_share: float = 0.3  # share reserved for the ALS route (0 when ALS is off)
+    neighbours_per_item: int = 200  # co-occurrence neighbours kept per title
+    # ALS retriever (0 factors disables it; skipped above als_max_interactions)
+    als_factors: int = 48
+    als_iterations: int = 10
+    als_reg: float = 0.1
+    als_alpha: float = 20.0
+    als_max_interactions: int = 3_000_000
+    # how stage 1's "similarity" blends its three signals
+    sim_mix_cooccurrence: float = 0.4  # tuned, see RankerWeights
+    sim_mix_als: float = 0.3
+    sim_mix_content: float = 0.3
     history_seed_items: int = 30  # most-recent positive items used as CG seeds
     # Budget for the whole compute path (candidates + ranking + diversity, or the
     # cold-start blend). Past it the request is served from cached trending.

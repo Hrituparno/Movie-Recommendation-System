@@ -15,3 +15,5 @@ eval/results*.json
 .ipynb_checkpoints/
 data/links.csv
 artifacts/
+data/tags.csv
+data/tmdb.csv

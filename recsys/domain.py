@@ -36,7 +36,8 @@ class Interaction:
 class Candidate:
     movie_id: int
     similarity: float  # stage-1 retrieval score, normalised to [0, 1]
-    route: str  # "cooccurrence" | "content" | "cold_start" | "trending"
+    route: str  # "cooccurrence" | "als" | "content" | "cold_item" | "trending"
+    because: int | None = None  # the liked title that contributed most
 
 
 @dataclass
@@ -44,6 +45,7 @@ class ScoredItem:
     movie_id: int
     score: float
     breakdown: dict[str, float] = field(default_factory=dict)
+    because: int | None = None
 
 
 @dataclass
