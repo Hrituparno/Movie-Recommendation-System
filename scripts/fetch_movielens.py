@@ -19,6 +19,7 @@ import argparse
 import io
 import logging
 import sys
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -81,11 +82,24 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _get(url: str, attempts: int = 3) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "movie-recsys-build/2 (+github.com/Hrituparno)"})
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310 (fixed https host)
+                return resp.read()
+        except Exception as exc:  # retried, then reported by the caller
+            last = exc
+            logging.warning("download attempt %d/%d failed: %r", i + 1, attempts, exc)
+            time.sleep(2 * (i + 1))
+    raise RuntimeError(f"could not download {url}: {last!r}")
+
+
 def download(url: str, s: Settings) -> bool:
     try:
         logging.info("downloading %s", url)
-        with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310 (fixed https host)
-            data = resp.read()
+        data = _get(url)
         for p in extract(data, s):
             logging.info("wrote %s", p)
         return True
