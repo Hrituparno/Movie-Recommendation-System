@@ -34,7 +34,7 @@ tested service.
                          │    • cold items: newly added, zero-interaction titles via content similarity    │
                          │    • excludes seen / skipped; optional genre filter  ──► 100 candidates         │
                          │      ▼                                                                          │
-                         │  STAGE 2  ranker  ── 50 ms budget (asyncio.wait_for on a thread pool) ──┐       │
+                         │  STAGE 2  ranker   (stages 1+2 share one time budget, run in a thread pool) ┐   │
                          │    score = w₁·similarity + w₂·recency + w₃·rating_confidence             │       │
                          │          + w₄·genre_affinity                                             │       │
                          │    MMR re-rank + franchise rules (no sequel back-to-back, ≤2 per series) │       │
@@ -199,8 +199,9 @@ Real response from the seeded synthetic data:
 
 `source` is one of `personalized`, `cold_start` or `fallback_trending`. Cold-start items
 carry a `{genre_match, trending}` breakdown instead. Null fields (such as `genre` when no
-filter is given) are omitted. When the ranker blows the budget,
-the response includes `"timed_out": true`. An unknown `genre` returns `422`.
+filter is given) are omitted. When the pipeline blows its time budget,
+the response includes `"timed_out": true`; when every pipeline worker is already busy it
+includes `"busy": true`. Both are served from cached trending. An unknown `genre` returns `422`.
 
 ### `POST /v1/events`
 
@@ -221,8 +222,17 @@ curl -X POST localhost:8000/v1/events -H 'content-type: application/json' -d '{
 | `rating`   | watched; seed if ≥ 4; affinity += rating − mean     | **yes**           |
 
 `rating` must be present only for `event_type=rating` (0.5–5.0). Unknown fields or
-movie ids return `422`. Idempotency works at two layers: `SET NX` on ingest, and a
-`processed:{event_id}` check in the worker, because streams deliver at least once.
+movie ids return `422`. Idempotency works at two layers, both scoped per user
+(`{user_id}:{event_id}`): `SET NX` on ingest, and a `processed:` check in the worker,
+because streams deliver at least once.
+
+### `POST /v1/guests`
+
+Issues a guest id and its write token: `201 {"user_id": "guest-3f9a…", "token": "…"}`.
+With `RECSYS_DEMO_MODE=true` (the public demo), `POST /v1/events` and
+`PUT /preferences` need that guest id plus the token in an `X-Guest-Token` header.
+Anything else gets `403`, so MovieLens dataset users are read-only. Tokens are an
+HMAC of the id signed with `RECSYS_GUEST_SECRET`; no server-side storage is needed.
 
 ### `PUT /v1/users/{user_id}/preferences`
 
@@ -230,8 +240,23 @@ Stores onboarding genres for cold-start users: `{"genres": ["Sci-Fi", "Animation
 
 ### `GET /v1/health`
 
-Reports the catalog/index status, Redis `ok | down | not_configured`, and the queue
-backend and depth. Returns `503` when Redis is configured but unreachable.
+Reports the catalog/index status, data source, trailer mode, demo mode, Redis
+`ok | down | not_configured`, and the queue backend and depth. Returns `503` when Redis is
+configured but unreachable.
+
+### Abuse limits
+
+| Protection | Default | Setting |
+| --- | --- | --- |
+| Reads per IP (recommendations, search, movie, profile) | 300/min | `RECSYS_RATE_LIMIT_READS_PER_MIN` |
+| Writes per IP (events, preferences) | 60/min | `RECSYS_RATE_LIMIT_WRITES_PER_MIN` |
+| New guests per IP | 10/min | `RECSYS_RATE_LIMIT_GUESTS_PER_MIN` |
+| Profiles kept in memory (LRU) | 5,000 | `RECSYS_MAX_PROFILES` |
+| Seen + skipped titles stored per user | 2,000 | `RECSYS_MAX_ITEMS_PER_USER` |
+
+Limited requests get `429` with `Retry-After`. Set `RECSYS_TRUST_PROXY=true` behind a
+proxy such as Render, so the client IP is read from `X-Forwarded-For`. Redis-backed
+profiles expire 30 days after their last write.
 
 ---
 
@@ -241,13 +266,21 @@ backend and depth. Returns `503` when Redis is configured but unreachable.
 |---|---|
 | similarity | 0.7 · normalised co-occurrence score + 0.3 · content cosine |
 | recency | `exp(−ln2 · age_years / 15)` on release year |
-| rating_confidence | Bayesian mean rating (prior weight 20), mapped to [0, 1]. Unrated titles sit at the global mean instead of 0 |
+| rating_confidence | Bayesian mean rating (prior weight 20) minus an uncertainty term of 1/√(n+1) stars, mapped to [0, 1]. Unrated titles score below almost every rated one, so "unknown" never beats "known good" |
 | genre_affinity | cosine(user genre affinity, item genres), mapped to [0, 1] |
 
 Default weights are `0.60 / 0.05 / 0.20 / 0.15`. They came from a small grid on a
 synthetic seed (7) different from the one reported below (42). Recency barely matters
 on synthetic data because the generator has no release-date effect. Re-tune on real
 data via the `RECSYS_W_*` variables.
+
+Personalised candidates come only from titles with at least one interaction. Newly
+added zero-interaction titles get up to 5 reserved `cold_item` slots instead.
+
+Stages 1 and 2 run together in a bounded thread pool, under one time budget
+(`RECSYS_PIPELINE_TIMEOUT_MS`, default 50 ms; `render.yaml` sets 400 ms for the free
+plan's shared CPU). The event loop never waits on model code. When all workers are busy,
+requests skip the queue and get cached trending immediately.
 
 Diversity uses MMR (`λ = 0.75`) on `max(content cosine, title TF-IDF cosine)` with
 three hard rules:
@@ -264,7 +297,7 @@ three hard rules:
 ## Tests
 
 ```bash
-pytest -q          # 40 tests, ~12 s
+pytest -q          # 72 tests, ~20 s
 ruff check .
 ```
 
@@ -278,8 +311,13 @@ in-process queue, and fakeredis with Redis Streams. Coverage includes:
   redelivery dedupe
 - the diversity rules (franchise keys, cap relaxation, near-duplicate titles,
   property check over 40 users' API responses)
-- a ranker forced past the 50 ms budget → `fallback_trending`, genre-matched, served
-  from the cached trending lists, never a 500, and fallbacks not cached
+- a ranker forced past the budget → `fallback_trending`, genre-matched, served from the
+  cached trending lists, never a 500, and fallbacks not cached; the event loop keeps
+  serving while a slow pipeline runs; a saturated pool answers instantly with `busy`
+- demo-mode guest tokens (forged, stolen and dataset-user writes rejected), per-user
+  event ids, 429 rate limiting, LRU profile cap and per-user item cap
+- unrated titles scoring below rated ones, typo-tolerant search (`toystory`, `avengrs`)
+  and stop-word queries returning nothing
 - cache hit/miss, invalidation on skip/rating, seen-filtering of cached lists,
   request validation, health
 
@@ -304,13 +342,14 @@ x86_64 sandbox. **Replace these numbers with a run on real MovieLens data.**
 | Strategy | Recall@20 | NDCG@10 | Coverage (catalog) | Coverage (active items) | Consecutive same-franchise | ms/user |
 |---|---:|---:|---:|---:|---:|---:|
 | Popularity baseline | 0.0606 | 0.0255 | 0.06% | 1.00% | 0.00% | 0.01 |
-| Candidate generator only | 0.3113 | 0.1767 | 2.45% | 38.08% | 1.00% | 1.33 |
-| Two-stage + diversity re-rank | 0.3087 | 0.1746 | 2.42% | 37.68% | 0.00% | 2.55 |
+| Candidate generator only | 0.3113 | 0.1767 | 2.43% | 37.83% | 1.00% | 0.97 |
+| Two-stage + diversity re-rank | 0.3139 | 0.1755 | 2.32% | 36.08% | 0.00% | 1.90 |
 <!-- EVAL_TABLE_END -->
 
 Reading the table: retrieval accounts for almost all of the lift over popularity
-(~5×). The re-ranking stage costs under 1% relative Recall@20 and in exchange removes
-every back-to-back sequel. That is the expected trade for a diversity stage. "Coverage
+(~5×). The ranking stage now edges past candidates-only on Recall@20 (0.314 vs 0.311),
+with NDCG@10 about level, while removing every back-to-back sequel. It overtook candidates-only once
+unrated titles stopped getting an inflated rating prior. "Coverage
 (catalog)" is measured against all 62k titles; "active items" counts only titles with
 at least one training interaction.
 
@@ -346,8 +385,8 @@ known + 50 cold-start users, `limit=10`, 2-core sandbox. **Replace with your own
   to an incremental co-occurrence store.
 - One worker per stream is assumed for profile read-modify-write. To scale out,
   partition the stream by `user_id` or use a Lua/`WATCH` update.
-- A thread that blows the timeout keeps running in the background until it finishes.
-  The bounded thread pool caps the damage, but a process-level ranker pool would give
-  hard cancellation.
+- A pipeline job that blows the budget keeps running until it finishes. Its slot stays
+  taken meanwhile, so a saturated pool sheds load to trending instead of queueing. A
+  process pool would allow hard cancellation.
 - The content embedding uses only genres and decade. Adding plot/tag embeddings
   (e.g. MovieLens genome tags) would sharpen cold-item retrieval.

@@ -24,6 +24,7 @@ class PipelineResult:
     items: list[ScoredItem]
     source: Source
     timings_ms: dict[str, float] = field(default_factory=dict)
+    candidates: int | None = None
 
 
 class Recommender:
@@ -90,6 +91,7 @@ class Recommender:
             items,
             Source.PERSONALIZED,
             {"candidate_ms": _ms(t0, t1), "rank_ms": _ms(t1, t2), "total_ms": _ms(t0)},
+            candidates=len(cands),
         )
 
 

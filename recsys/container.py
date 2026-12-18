@@ -49,7 +49,7 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
         queue = RedisStreamQueue(redis, settings.events_stream, settings.events_group)
     else:
         cache = MemoryCache()
-        profiles = MemoryProfileStore()
+        profiles = MemoryProfileStore(settings.max_profiles)
         queue = InProcessQueue()
     processor = EventProcessor(
         recommender.catalog,
@@ -58,6 +58,7 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
         global_mean_rating=recommender.index.global_mean,
         positive_threshold=settings.positive_rating_threshold,
         dedupe_ttl_seconds=settings.idempotency_ttl_seconds,
+        max_items_per_user=settings.max_items_per_user,
     )
     service = RecommendationService(recommender, cache, profiles, settings)
     trailers = TrailerService(recommender.catalog, load_links(settings.links_path), settings.tmdb_api_key)

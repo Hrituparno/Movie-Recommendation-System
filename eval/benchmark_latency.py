@@ -83,7 +83,13 @@ def main(argv: list[str] | None = None) -> None:
             ids += [f"bench-new-{run_tag}-{i}" for i in range(args.cold_users)]
 
             def get(path: str) -> dict:
-                r = http.get(path)
+                # respect the server's rate limit: wait and retry, so 429s are
+                # never counted as latency samples
+                while True:
+                    r = http.get(path)
+                    if r.status_code != 429:
+                        break
+                    time.sleep(float(r.headers.get("Retry-After", "1")))
                 r.raise_for_status()
                 return r.json()
 
@@ -98,7 +104,11 @@ def main(argv: list[str] | None = None) -> None:
         if args.redis_url:
             settings = replace(settings, redis_url=args.redis_url)
         # long TTL so warm-pass entries cannot expire mid-run
-        settings = replace(settings, cache_ttl_seconds=max(settings.cache_ttl_seconds, 600))
+        settings = replace(
+            settings,
+            cache_ttl_seconds=max(settings.cache_ttl_seconds, 600),
+            rate_limit_reads_per_min=0,  # measuring the service, not the limiter
+        )
         app = create_app(settings)
         with TestClient(app) as client:
             c = app.state.container

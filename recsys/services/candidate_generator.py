@@ -1,12 +1,17 @@
 """Stage 1 — candidate generation.
 
-Retrieves ``pool_size`` (default 100) candidates from two routes:
+Retrieves ``pool_size`` (default 100) candidates from three routes:
 
-* **co-occurrence**: sum of the user's recent positive items' top-K cosine
-  neighbours (precomputed sparse matrix), with a position-based recency weight;
+* **co-occurrence**: weighted sum of the user's recent positive items' top-K
+  cosine neighbours (precomputed sparse matrix), with a position-based recency
+  weight. Computed sparsely: only items that are someone's neighbour are touched.
 * **content**: dot product between the user's content profile (mean embedding
-  of recent positives) and every catalog item. This route is what lets
-  zero-interaction titles surface (cold items).
+  of recent positives) and the embeddings of *active* items (those with at
+  least one interaction). Restricting to active items keeps never-watched
+  catalogue filler out of personalised lists and cuts the work ~6x on
+  MovieLens-small.
+* **cold items**: newly added titles with zero interactions, matched by
+  content similarity into a few reserved slots so they are not dropped.
 
 Already-seen and skipped titles are excluded before selection.
 """
@@ -14,6 +19,7 @@ Already-seen and skipped titles are excluded before selection.
 from __future__ import annotations
 
 import numpy as np
+from scipy import sparse
 
 from recsys.domain import Candidate, UserProfile
 from recsys.store.catalog import Catalog
@@ -22,6 +28,19 @@ from recsys.store.interactions import InteractionIndex
 SEED_DECAY = 0.9
 COLD_ITEM_SLOTS = 5
 COLD_ITEM_MIN_SIM = 0.3
+
+
+def _top(rows: np.ndarray, score: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Top-k (rows, scores) by score, descending, ignoring non-positive scores."""
+    keep = score > 0
+    rows, score = rows[keep], score[keep]
+    if k <= 0:
+        return rows[:0], score[:0]
+    if len(rows) > k:
+        part = np.argpartition(-score, k - 1)[:k]
+        rows, score = rows[part], score[part]
+    order = np.argsort(-score, kind="stable")
+    return rows[order], score[order]
 
 
 class CandidateGenerator:
@@ -47,72 +66,80 @@ class CandidateGenerator:
         w = SEED_DECAY ** np.arange(len(rows) - 1, -1, -1, dtype=np.float32)
         return rows, w
 
-    def scores(self, profile: UserProfile) -> tuple[np.ndarray, np.ndarray]:
-        """Dense (cooccurrence, content) score arrays over the whole catalog."""
-        self.index.ensure_size(len(self.catalog))
-        rows, w = self._seed_rows(profile)
-        n = len(self.catalog)
-        if not rows:
-            return np.zeros(n, np.float32), np.zeros(n, np.float32)
-        nb = self.index.neighbours[rows]
-        co = np.asarray(nb.T @ w).ravel().astype(np.float32)
-        mx = co.max()
-        if mx > 0:
-            co /= mx
-        content = self.catalog.embeddings @ self.catalog.content_profile(rows, list(w))
-        return co, content.astype(np.float32)
+    def _allowed(self, rows: np.ndarray, excluded: np.ndarray, genre_col: int | None) -> np.ndarray:
+        mask = ~np.isin(rows, excluded)
+        if genre_col is not None:
+            mask &= self.catalog.genre_matrix[rows, genre_col] > 0
+        return mask
 
     def generate(
         self, profile: UserProfile, genre: str | None = None, k: int | None = None
     ) -> list[Candidate]:
         k = k or self.pool_size
-        cat = self.catalog
-        co, content = self.scores(profile)
-        n = len(cat)
-        allowed = np.ones(n, dtype=bool)
-        excl = [cat.index[m] for m in (profile.seen | profile.skipped) if m in cat.index]
-        allowed[excl] = False
-        if genre:
-            allowed &= cat.genre_mask(genre)
+        cat, idx = self.catalog, self.index
+        idx.ensure_size(len(cat))
+        seed_rows, w = self._seed_rows(profile)
+        if not seed_rows:
+            return []
 
+        excluded = np.fromiter(
+            (cat.index[m] for m in (profile.seen | profile.skipped) if m in cat.index), dtype=np.int64
+        )
+        genre_col: int | None = None
+        if genre:
+            canon = cat.canonical_genre(genre)
+            if canon is None:
+                return []
+            genre_col = cat.genre_list.index(canon)
+
+        user_vec = cat.content_profile(seed_rows, list(w))
         chosen: dict[int, str] = {}
 
-        def take(score: np.ndarray, want: int, route: str, extra_mask: np.ndarray | None = None) -> None:
-            mask = allowed & (score > 0)
-            if extra_mask is not None:
-                mask &= extra_mask
-            if chosen:
-                mask[list(chosen)] = False
-            avail = int(mask.sum())
-            want = min(want, avail)
-            if want <= 0:
-                return
-            s = np.where(mask, score, -np.inf)
-            top = np.argpartition(-s, want - 1)[:want]
-            for r in top[np.argsort(-s[top], kind="stable")]:
-                chosen[int(r)] = route
-
-        # 1) cold items: newly added titles with zero interactions, content-similar
+        # 1) cold items: newly added titles with zero interactions
         if cat.new_movie_ids:
-            new_mask = np.zeros(n, dtype=bool)
-            new_mask[[cat.index[m] for m in cat.new_movie_ids if m in cat.index]] = True
-            new_mask &= self.index.popularity[:n] == 0
-            take(np.where(content >= COLD_ITEM_MIN_SIM, content, 0.0), COLD_ITEM_SLOTS, "cold_item", new_mask)
+            new_rows = np.array([cat.index[m] for m in cat.new_movie_ids if m in cat.index], dtype=np.int64)
+            new_rows = new_rows[idx.popularity[new_rows] == 0]
+            new_rows = new_rows[self._allowed(new_rows, excluded, genre_col)]
+            if len(new_rows):
+                sim = cat.embeddings[new_rows] @ user_vec
+                sim = np.where(sim >= COLD_ITEM_MIN_SIM, sim, 0.0)
+                for r in _top(new_rows, sim, COLD_ITEM_SLOTS)[0]:
+                    chosen[int(r)] = "cold_item"
 
-        # 2) collaborative route
+        # 2) collaborative route, sparse: only neighbours of the seeds are touched
+        co_vec = (sparse.csr_matrix(w[None, :]) @ idx.neighbours[seed_rows]).tocsr()
+        co_rows = co_vec.indices.astype(np.int64)
+        co_vals = co_vec.data.astype(np.float32)
+        if len(co_vals) and co_vals.max() > 0:
+            co_vals = co_vals / co_vals.max()
+        keep = self._allowed(co_rows, excluded, genre_col)
+        co_rows, co_vals = co_rows[keep], co_vals[keep]
         n_content = int(round(k * self.content_share))
-        take(co, k - n_content - len(chosen), "cooccurrence")
+        for r in _top(co_rows, co_vals, k - n_content - len(chosen))[0]:
+            chosen.setdefault(int(r), "cooccurrence")
 
-        # 3) content route, tie-broken by popularity so identical genre vectors
-        #    don't return arbitrary obscure titles
-        pop = self.index.popularity[:n]
-        pop_norm = np.log1p(pop) / np.log1p(pop.max()) if pop.max() > 0 else pop
-        take(content * (0.9 + 0.1 * pop_norm), k - len(chosen), "content")
+        # 3) content route over active items, tie-broken by popularity
+        active = idx.active_rows
+        active = active[self._allowed(active, excluded, genre_col)]
+        if chosen:
+            active = active[~np.isin(active, np.fromiter(chosen, dtype=np.int64))]
+        if len(active):
+            content = cat.embeddings[active] @ user_vec
+            pop = idx.popularity[active]
+            pmax = float(idx.popularity.max()) or 1.0
+            content_rank = content * (0.85 + 0.15 * np.log1p(pop) / np.log1p(pmax))
+            for r in _top(active, content_rank, k - len(chosen))[0]:
+                chosen.setdefault(int(r), "content")
 
-        rows = np.fromiter(chosen.keys(), dtype=np.int64)
-        if len(rows) == 0:
+        if not chosen:
             return []
-        sim = 0.7 * co[rows] + 0.3 * content[rows]
+        rows = np.fromiter(chosen, dtype=np.int64)
+        co_lookup = dict(zip(co_rows.tolist(), co_vals.tolist(), strict=True))
+        co_score = np.array([co_lookup.get(int(r), 0.0) for r in rows], dtype=np.float32)
+        content_score = np.clip(cat.embeddings[rows] @ user_vec, 0.0, 1.0)
+        sim = 0.7 * co_score + 0.3 * content_score
         cold = np.array([chosen[int(r)] == "cold_item" for r in rows])
-        sim = np.where(cold, np.maximum(sim, content[rows] * 0.8), sim)
-        return [Candidate(int(cat.movie_ids[r]), float(s), chosen[int(r)]) for r, s in zip(rows, sim)]
+        sim = np.where(cold, np.maximum(sim, content_score * 0.8), sim)
+        return [
+            Candidate(int(cat.movie_ids[r]), float(s), chosen[int(r)]) for r, s in zip(rows, sim, strict=True)
+        ]

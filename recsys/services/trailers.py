@@ -21,6 +21,7 @@ import urllib.request
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 
+from recsys.data.loader import display_title
 from recsys.store.catalog import Catalog
 
 log = logging.getLogger(__name__)
@@ -98,8 +99,7 @@ class TrailerService:
     # ------------------------------------------------------------------ api
     def search_url(self, movie_id: int) -> str:
         m = self.catalog.meta(movie_id)
-        base = m.title.rsplit("(", 1)[0].strip() if m.year else m.title
-        q = f"{base} {m.year or ''} official trailer".replace("  ", " ")
+        q = f"{display_title(m.title)} {m.year or ''} official trailer".replace("  ", " ")
         return "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": q})
 
     def get(self, movie_id: int) -> TrailerInfo:
@@ -121,8 +121,7 @@ class TrailerService:
         if self.key:
             if tmdb_id is None:
                 m = self.catalog.meta(movie_id)
-                title = m.title.rsplit("(", 1)[0].strip() if m.year else m.title
-                params = {"query": title}
+                params = {"query": display_title(m.title)}
                 if m.year:
                     params["year"] = str(m.year)
                 found = self._tmdb("/search/movie", **params)

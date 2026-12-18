@@ -42,6 +42,7 @@ def build_index(settings: Settings, catalog: Catalog, interactions: pd.DataFrame
         positive_threshold=settings.positive_rating_threshold,
         trending_half_life_days=settings.trending_half_life_days,
         rating_prior_strength=settings.rating_prior_strength,
+        rating_uncertainty=settings.rating_uncertainty,
         history_seed_items=settings.history_seed_items,
     )
 
