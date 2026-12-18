@@ -63,14 +63,25 @@ class RecommendationService:
         # shared with the worker, which does not load the interaction log
         await self.cache.set_json("meta:global_mean", self.rec.index.global_mean)
 
+    def free_slots(self) -> int:
+        return self._slots._value  # noqa: SLF001 (read-only peek for the metrics gauge)
+
     async def profile(self, user_id: str) -> UserProfile:
         base = self.rec.index.base_profile(user_id)
-        delta = await self.profiles.get(user_id)
+        try:
+            delta = await self.profiles.get(user_id)
+        except Exception:
+            # profile store (Redis) down: serve from the offline profile alone
+            log.warning("profile store read failed for %s; using base profile", user_id)
+            return base
         return base.merged_with(delta)
 
     async def _fallback(self, profile: UserProfile, limit: int, genre: str | None) -> list[ScoredItem]:
         canon = self.rec.catalog.canonical_genre(genre) if genre else None
-        ids = await self.cache.get_json(trending_key(canon))
+        try:
+            ids = await self.cache.get_json(trending_key(canon))
+        except Exception:
+            ids = None
         if ids is None:  # cache unavailable or cold: compute locally
             ids = self.rec.trending.top(canon, set(), 200)
         excl = profile.seen | profile.skipped

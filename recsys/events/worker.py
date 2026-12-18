@@ -39,7 +39,9 @@ async def run(settings: Settings, stop: asyncio.Event | None = None) -> None:
         dedupe_ttl_seconds=settings.idempotency_ttl_seconds,
         max_items_per_user=settings.max_items_per_user,
     )
-    queue = RedisStreamQueue(redis, settings.events_stream, settings.events_group)
+    queue = RedisStreamQueue(
+        redis, settings.events_stream, settings.events_group, maxlen=settings.events_stream_maxlen
+    )
     log.info("worker consuming %s as %s/%s", settings.events_stream, settings.events_group, queue.consumer)
     try:
         await queue.consume(processor.handle, stop)

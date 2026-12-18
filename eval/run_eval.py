@@ -57,6 +57,13 @@ def main(argv: list[str] | None = None) -> dict:
     ap.add_argument("--holdout", type=int, default=5, help="most-recent interactions held out per user")
     ap.add_argument("--min-train", type=int, default=5)
     ap.add_argument("--json", type=Path, default=None)
+    ap.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="fail (exit 1) if Recall@20 or NDCG@10 of any strategy drops below this saved result",
+    )
+    ap.add_argument("--tolerance", type=float, default=0.05, help="allowed relative drop vs baseline")
     args = ap.parse_args(argv)
 
     random.seed(args.seed)
@@ -159,7 +166,38 @@ def main(argv: list[str] | None = None) -> dict:
     out = {"data": data_label, "users": len(users), "holdout": args.holdout, "results": results}
     if args.json:
         args.json.write_text(json.dumps(out, indent=2))
+    if args.baseline:
+        failures = check_baseline(out, args.baseline, args.tolerance)
+        if failures:
+            print("**Regression vs baseline:**\n\n" + "\n".join(f"- {f}" for f in failures))
+            raise SystemExit(1)
     return out
+
+
+def check_baseline(out: dict, path: Path, tolerance: float) -> list[str]:
+    """Compare against a saved run on the same data. Returns failure messages."""
+    if not path.exists():
+        print(f"No baseline at {path} yet: save this run's --json output there to enable the check.\n")
+        return []
+    base = json.loads(path.read_text())
+    if base.get("data") != out["data"] or base.get("holdout") != out["holdout"]:
+        print(f"Baseline {path} is for different data ({base.get('data')}); skipping the check.\n")
+        return []
+    failures = []
+    for strategy, metrics in base["results"].items():
+        now = out["results"].get(strategy)
+        if now is None:
+            failures.append(f"{strategy}: missing from this run")
+            continue
+        for metric in ("recall@20", "ndcg@10"):
+            floor = metrics[metric] * (1 - tolerance)
+            if now[metric] < floor:
+                failures.append(
+                    f"{strategy} {metric}: {now[metric]:.4f} < {floor:.4f} "
+                    f"(baseline {metrics[metric]:.4f}, tolerance {tolerance:.0%})"
+                )
+    print(f"Baseline check against {path}: {'FAILED' if failures else 'passed'}.\n")
+    return failures
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+# Optional: keep the free Render instance awake during Indian daytime so the
+# first visitor doesn't wait ~1 minute for a cold start.
+#
+# Off by default. To turn it on, add a repository variable (Settings ->
+# Secrets and variables -> Actions -> Variables) named KEEPALIVE_URL with the
+# site's address, e.g. https://movie-recommendation-system-dl7j.onrender.com
+#
+# Cost: Render's free plan gives 750 instance-hours a month per workspace,
+# shared by every free service. Pinging 15 hours a day uses ~465 of them.
+# GitHub may delay scheduled runs, and pauses them after 60 days without
+# repository activity.
+name: Keep demo awake
+
+on:
+  schedule:
+    - cron: "*/10 3-17 * * *" # every 10 min, 08:30-23:30 IST (03:00-17:59 UTC)
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    if: ${{ vars.KEEPALIVE_URL != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsS --max-time 120 "${{ vars.KEEPALIVE_URL }}/v1/health" || true

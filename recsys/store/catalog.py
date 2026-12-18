@@ -101,6 +101,16 @@ class Catalog:
         self.titles = df["title"].to_numpy(dtype=object)
         self.genres = [tuple(gs) for gs in df["genres"]]
 
+    # ----------------------------------------------------------- persistence
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state.pop("_lock", None)  # locks cannot be pickled
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
     # ---------------------------------------------------------------- queries
     def __len__(self) -> int:
         return len(self.movie_ids)

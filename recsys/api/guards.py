@@ -28,8 +28,13 @@ TOKEN_HEADER = "X-Guest-Token"
 class GuestTokens:
     def __init__(self, secret: str):
         # no secret configured -> a random one per process; tokens then expire on
-        # restart, which matches the in-memory profile store's lifetime
+        # restart, which matches the in-memory profile store's lifetime. With
+        # Redis, the app swaps in a secret shared through Redis (use_secret).
         self._key = (secret or secrets.token_hex(32)).encode()
+        self.configured = bool(secret)
+
+    def use_secret(self, secret: str) -> None:
+        self._key = secret.encode()
 
     def new_guest(self) -> tuple[str, str]:
         user_id = GUEST_PREFIX + secrets.token_hex(6)
@@ -87,3 +92,25 @@ def client_ip(request: Request, trust_proxy: bool) -> str:
 
 def retry_after(wait: float) -> str:
     return str(max(1, math.ceil(wait)))
+
+
+async def shared_secret(redis, key: str = "recsys:meta:guest_secret") -> str:  # noqa: ANN001
+    """Get-or-create a signing secret kept in Redis, so guest tokens survive
+    restarts and work across instances without putting a secret in config."""
+    await redis.set(key, secrets.token_hex(32), nx=True)
+    value = await redis.get(key)
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+# The demo page only: inline script/style (single-file page), YouTube embeds and
+# TMDB posters. /docs keeps its own CDN assets, so it gets no CSP.
+PAGE_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: https://image.tmdb.org; frame-src https://www.youtube-nocookie.com; "
+    "connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+)

@@ -6,7 +6,10 @@ the service is built instead of being committed to the repo. A failed
 download does not fail the build: the service then falls back to the
 synthetic interaction log.
 
-    python -m scripts.fetch_movielens [--force]
+    python -m scripts.fetch_movielens [--force] [--no-model]
+
+After the download it also prebuilds the model (``scripts.build_model``), so
+the deploy's build command stays a single step.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from recsys.config import Settings  # noqa: E402
+from scripts import build_model  # noqa: E402
 
 URL = "https://files.grouplens.org/datasets/movielens/ml-latest-small.zip"
 MEMBERS = {"ratings.csv": "ratings_path", "links.csv": "links_path"}
@@ -48,20 +52,31 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", default=URL)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--no-model", action="store_true", help="skip prebuilding the model")
     args = ap.parse_args(argv)
     s = Settings.from_env()
     if s.ratings_path.exists() and s.links_path.exists() and not args.force:
         logging.info("%s and %s already present; skipping download", s.ratings_path, s.links_path)
-        return 0
+    else:
+        download(args.url, s)
+    if not args.no_model:
+        try:
+            build_model.main([])
+        except Exception:
+            # the service can still build in memory at start; never fail the deploy here
+            logging.exception("prebuilding the model failed; the service will build it at start")
+    return 0
+
+
+def download(url: str, s: Settings) -> None:
     try:
-        logging.info("downloading %s", args.url)
-        with urllib.request.urlopen(args.url, timeout=60) as resp:  # noqa: S310 (fixed https host)
+        logging.info("downloading %s", url)
+        with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310 (fixed https host)
             data = resp.read()
         for p in extract(data, s):
             logging.info("wrote %s", p)
     except Exception as exc:
         logging.warning("MovieLens download failed (%s); the service will use synthetic data", exc)
-    return 0
 
 
 if __name__ == "__main__":

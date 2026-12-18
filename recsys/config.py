@@ -36,6 +36,10 @@ class Settings:
     # interaction log is generated on top of the real catalog.
     ratings_path: Path = REPO_ROOT / "data" / "ratings.csv"
     synthetic_if_missing: bool = True
+    # Prebuilt catalog + interaction index (``python -m scripts.build_model``).
+    # Loaded at start when its fingerprint matches the data and settings, which
+    # turns a ~40 s rebuild on a small host into a few seconds of loading.
+    model_path: Path = REPO_ROOT / "artifacts" / "model.pkl"
     # MovieLens links.csv (movieId,imdbId,tmdbId) used for trailer / poster lookup
     links_path: Path = REPO_ROOT / "data" / "links.csv"
     # Optional TMDB credential (v3 API key or v4 read token) for embeddable
@@ -52,6 +56,7 @@ class Settings:
     redis_url: str = ""
     events_stream: str = "recsys:events"
     events_group: str = "recsys-workers"
+    events_stream_maxlen: int = 10_000  # trimmed (approximately) past this; fits small Redis plans
     # Run the event consumer inside the API process. Defaults to on when no
     # Redis URL is set (in-process queue); docker-compose runs a separate worker.
     embedded_worker: bool = True

@@ -19,7 +19,7 @@ class Cache(Protocol):
     async def set_json(self, key: str, value: Any, ttl: int | None = None) -> None: ...
     async def set_if_absent(self, key: str, ttl: int) -> bool: ...
     async def delete(self, key: str) -> None: ...
-    async def incr(self, key: str) -> int: ...
+    async def incr(self, key: str, ttl: int | None = None) -> int: ...
     async def get_int(self, key: str) -> int: ...
     async def ping(self) -> bool: ...
     async def clear(self) -> None: ...
@@ -66,9 +66,9 @@ class MemoryCache:
     async def delete(self, key: str) -> None:
         self._data.pop(key, None)
 
-    async def incr(self, key: str) -> int:
+    async def incr(self, key: str, ttl: int | None = None) -> int:
         v = int(self._get(key) or 0) + 1
-        self._data[key] = (str(v), None)
+        self._data[key] = (str(v), time.monotonic() + ttl if ttl else None)
         return v
 
     async def get_int(self, key: str) -> int:
@@ -99,8 +99,12 @@ class RedisCache:
     async def delete(self, key: str) -> None:
         await self.r.delete(self.p + key)
 
-    async def incr(self, key: str) -> int:
-        return int(await self.r.incr(self.p + key))
+    async def incr(self, key: str, ttl: int | None = None) -> int:
+        if ttl is None:
+            return int(await self.r.incr(self.p + key))
+        async with self.r.pipeline(transaction=True) as pipe:
+            value, _ = await pipe.incr(self.p + key).expire(self.p + key, ttl).execute()
+        return int(value)
 
     async def get_int(self, key: str) -> int:
         v = await self.r.get(self.p + key)
@@ -119,6 +123,11 @@ class RedisCache:
 
 def rec_key(user_id: str, version: int, genre: str | None, limit: int) -> str:
     return f"rec:{user_id}:v{version}:{(genre or '*').lower()}:{limit}"
+
+
+# Version counters expire with the profiles they track; losing one only means a
+# cached list (60 s TTL) may be reused once.
+VERSION_TTL_SECONDS = 30 * 86400
 
 
 def version_key(user_id: str) -> str:

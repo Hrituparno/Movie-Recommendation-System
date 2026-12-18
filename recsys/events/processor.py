@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from recsys.cache import Cache, version_key
+from recsys.cache import VERSION_TTL_SECONDS, Cache, version_key
 from recsys.domain import HIGH_SIGNAL_EVENTS, EventType, UserProfile
 from recsys.store.catalog import Catalog
 from recsys.store.profiles import MAX_RECENT, ProfileStore
@@ -93,5 +93,5 @@ class EventProcessor:
 
         await self.profiles.update(user_id, apply)
         if etype in HIGH_SIGNAL_EVENTS:
-            await self.cache.incr(version_key(user_id))
+            await self.cache.incr(version_key(user_id), ttl=VERSION_TTL_SECONDS)
         self.processed += 1
