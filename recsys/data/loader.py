@@ -136,6 +136,14 @@ def load_tags(path: Path) -> dict[int, str]:
     return {int(m): " ".join(g) for m, g in df.groupby("movieId")["tag"]}
 
 
+def load_wikidata_trailers(path: Path) -> dict[int, str]:
+    """``data/wikidata_trailers.csv`` -> {movieId: youtube id}; empty if missing."""
+    if not path.exists():
+        return {}
+    df = pd.read_csv(path, dtype={"movieId": "int64", "youtube_key": "string"}, keep_default_na=False)
+    return {int(m): str(k) for m, k in zip(df["movieId"], df["youtube_key"], strict=True) if k}
+
+
 TMDB_COLUMNS = ["movieId", "collection_id", "overview", "poster_path", "youtube_key"]
 
 

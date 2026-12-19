@@ -3,7 +3,9 @@
 Order of preference for a movie's trailer:
   1. TMDB ``/movie/{id}/videos`` (needs ``RECSYS_TMDB_API_KEY``) -> a YouTube
      video id the demo page can embed with youtube-nocookie.com;
-  2. otherwise a YouTube *search* link for "<title> <year> trailer", which
+  2. a trailer listed on Wikidata (``data/wikidata_trailers.csv``, fetched at
+     build time with no key; only videos marked as trailers are kept);
+  3. otherwise a YouTube *search* link for "<title> <year> trailer", which
      always works and needs no key.
 
 TMDB ids come from MovieLens ``links.csv``; titles without one are resolved
@@ -38,7 +40,7 @@ class TrailerInfo:
     imdb_url: str | None
     tmdb_url: str | None
     poster_url: str | None
-    source: str  # "tmdb" | "search"
+    source: str  # "tmdb" | "wikidata" | "search"
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -53,6 +55,7 @@ class TrailerService:
         timeout: float = 3.0,
         cache_size: int = 5000,
         prefetched: dict[int, tuple[str, str]] | None = None,
+        wikidata: dict[int, str] | None = None,
     ):
         self.catalog = catalog
         self.links = links
@@ -63,10 +66,21 @@ class TrailerService:
         self._lock = threading.Lock()
         # {movieId: (youtube_key, poster_path)} from data/tmdb.csv, built at deploy
         self.prefetched = prefetched or {}
+        # {movieId: youtube_id} from data/wikidata_trailers.csv, built at deploy
+        self.wikidata = wikidata or {}
 
     @property
     def tmdb_enabled(self) -> bool:
         return bool(self.key) or bool(self.prefetched)
+
+    @property
+    def mode(self) -> str:
+        """What /v1/health reports: how trailers are found."""
+        if self.tmdb_enabled:
+            return "tmdb"
+        if self.wikidata:
+            return "wikidata"
+        return "youtube_search"
 
     # ------------------------------------------------------------------ http
     def _tmdb(self, path: str, **params: str) -> dict | None:
@@ -140,6 +154,9 @@ class TrailerService:
                     youtube_id = self._pick_trailer((details.get("videos") or {}).get("results", []))
                     if details.get("poster_path"):
                         poster = TMDB_IMG + details["poster_path"]
+        source = "tmdb" if youtube_id else "search"
+        if youtube_id is None and movie_id in self.wikidata:
+            youtube_id, source = self.wikidata[movie_id], "wikidata"
         return TrailerInfo(
             movie_id=movie_id,
             youtube_id=youtube_id,
@@ -147,5 +164,5 @@ class TrailerService:
             imdb_url=imdb_url,
             tmdb_url=f"https://www.themoviedb.org/movie/{tmdb_id}" if tmdb_id else None,
             poster_url=poster,
-            source="tmdb" if youtube_id else "search",
+            source=source,
         )

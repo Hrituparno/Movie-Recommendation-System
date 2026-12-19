@@ -51,6 +51,10 @@ class Settings:
     # Optional TMDB credential (v3 API key or v4 read token) for embeddable
     # trailers and posters. Never commit it: set RECSYS_TMDB_API_KEY in the host.
     tmdb_api_key: str = ""
+    # Keyless trailers from Wikidata (scripts.fetch_wikidata), used for titles
+    # TMDB gives no trailer for; only videos marked as trailers are kept.
+    wikidata_trailers: bool = True
+    wikidata_path: Path = REPO_ROOT / "data" / "wikidata_trailers.csv"
     synthetic_users: int = 2000
     synthetic_seed: int = 42
     # Cap on users loaded from a real ratings file (0 = all). Useful for the

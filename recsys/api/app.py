@@ -341,7 +341,7 @@ def create_app(
             "movies": len(cat),
             "users_indexed": len(c.recommender.index.base_profiles),
             "data_source": c.recommender.data_source,
-            "trailers": "tmdb" if c.trailers.tmdb_enabled else "youtube_search",
+            "trailers": c.trailers.mode,
             "demo_mode": settings.demo_mode,
         }
         if c.redis is None:

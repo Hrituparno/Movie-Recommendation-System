@@ -64,6 +64,14 @@ jobs:
             cat curl.err | tee fetch.log
             python -m scripts.fetch_movielens --no-model --strict 2>&1 | tee -a fetch.log
           fi
+      - name: Report Wikidata trailer coverage
+        # fetch_movielens already ran scripts.fetch_wikidata; this only reports it
+        continue-on-error: true
+        shell: bash
+        run: |
+          python -m eval.trailer_coverage | tee trailers.md
+          cat trailers.md >> "$GITHUB_STEP_SUMMARY"
+          python -m eval.annotate "Wikidata trailer coverage (real data)" < trailers.md
       - name: Evaluate and compare with eval/baseline.json
         shell: bash
         run: |

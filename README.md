@@ -173,7 +173,15 @@ same region.
   that file present, trailers play inside the page and posters show without any TMDB
   call at request time. Collections join the franchise rules, and overviews can feed the
   content embedding. The fetch adds a few minutes to each build; without a key it is
-  skipped.
+  skipped. themoviedb.org is blocked on some Indian networks (notably Jio); sign up from
+  another network if the site won't load. Render's servers can reach it either way.
+- **Wikidata trailers (no key):** every build also runs `scripts.fetch_wikidata`, which
+  asks Wikidata for YouTube videos attached to films and matches them to MovieLens by
+  IMDb id. Most of those videos are full films, so it keeps only ones marked as trailers
+  (the "trailer" role, or a "trailer"/"teaser" title) and under 10 minutes. These play
+  inside the page for titles TMDB has no trailer for; the rest keep the YouTube search
+  link. Coverage is partial and skews to well-known films; CI reports it on every run.
+  Set `RECSYS_WIKIDATA_TRAILERS=false` to turn it off.
 
 ### Keeping it awake (optional)
 

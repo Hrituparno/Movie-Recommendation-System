@@ -98,7 +98,7 @@ class TrailerOut(BaseModel):
     imdb_url: str | None
     tmdb_url: str | None
     poster_url: str | None
-    source: Literal["tmdb", "search"]
+    source: Literal["tmdb", "wikidata", "search"]
 
 
 class MovieDetailOut(MovieOut):

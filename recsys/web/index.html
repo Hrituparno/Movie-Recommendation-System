@@ -307,7 +307,7 @@ async function loadHealth() {
   $("#status").innerHTML = `
     <span class="pill">data <b>${esc(s.data_source)}</b></span>
     <span class="pill"><b>${s.movies.toLocaleString()}</b> movies</span>
-    <span class="pill">trailers <b>${s.trailers === "tmdb" ? "embedded" : "via YouTube"}</b></span>`;
+    <span class="pill">trailers <b>${{ tmdb: "embedded", wikidata: "embedded + YouTube" }[s.trailers] || "via YouTube"}</b></span>`;
   if (s.trailers === "tmdb") $("#tmdbNote").textContent = "Posters and trailer lookup use the TMDB API but are not endorsed or certified by TMDB.";
 }
 
@@ -487,6 +487,7 @@ async function openTrailer(id, title) {
     `<a href="${esc(t.youtube_search_url)}" target="_blank" rel="noopener">Search on YouTube</a>`,
     t.imdb_url ? `<a href="${esc(t.imdb_url)}" target="_blank" rel="noopener">IMDb</a>` : "",
     t.tmdb_url ? `<a href="${esc(t.tmdb_url)}" target="_blank" rel="noopener">TMDB</a>` : "",
+    t.source === "wikidata" ? `trailer listed on <a href="https://www.wikidata.org/" target="_blank" rel="noopener">Wikidata</a>` : "",
   ].filter(Boolean).join(" · ");
   if (t.youtube_id) {
     $("#dlgContent").innerHTML = `
