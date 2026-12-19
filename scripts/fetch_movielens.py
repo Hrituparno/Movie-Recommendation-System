@@ -9,7 +9,8 @@ synthetic interaction log.
     python -m scripts.fetch_movielens [--force] [--no-model]
 
 After the download it fetches TMDB metadata when ``RECSYS_TMDB_API_KEY`` is set
-(``scripts.fetch_tmdb``) and prebuilds the model (``scripts.build_model``), so
+(``scripts.fetch_tmdb``), keyless trailers from Wikidata (``scripts.fetch_wikidata``)
+and prebuilds the model (``scripts.build_model``), so
 the deploy's build command stays a single step.
 """
 
@@ -28,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from recsys.config import Settings  # noqa: E402
-from scripts import build_model, fetch_tmdb  # noqa: E402
+from scripts import build_model, fetch_tmdb, fetch_wikidata  # noqa: E402
 
 URL = "https://files.grouplens.org/datasets/movielens/ml-latest-small.zip"
 MEMBERS = {"ratings.csv": "ratings_path", "links.csv": "links_path"}
@@ -78,6 +79,11 @@ def main(argv: list[str] | None = None) -> int:
             fetch_tmdb.run(s)
         except Exception:
             logging.exception("TMDB metadata fetch failed; continuing without it")
+    if s.wikidata_trailers and not s.wikidata_path.exists():
+        try:
+            fetch_wikidata.run(s)
+        except Exception:
+            logging.exception("Wikidata trailer fetch failed; continuing without it")
     if not args.no_model:
         try:
             build_model.main([])

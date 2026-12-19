@@ -145,7 +145,18 @@ Visitors can:
   streams films.
 
 Extra endpoints behind the page: `GET /v1/movies/search?q=`, `GET /v1/movies/{id}` (with
-trailer info), `GET /v1/users/{id}/profile`, `GET /v1/genres`, `GET /v1/demo/users`.
+trailer info and plot overview), `GET /v1/movies/{id}/similar` ("More like this":
+co-occurrence blended with content similarity, at most two per series, optionally hiding
+what `user_id` already rated), `GET /v1/moods` and `?mood=` on recommendations (fixed genre
+recipes such as feel-good or mind-bending, applied as a filter after ranking),
+`GET /v1/stats` (model settings, offline eval and live traffic for the "How it works"
+page), `GET /v1/users/{id}/profile`, `GET /v1/genres`, `GET /v1/demo/users`.
+
+The page itself is one HTML file with a dark "picture house" theme and a light one, a
+movie page with the trailer, a "why this pick" breakdown (each ranking signal times its
+weight) and "More like this", plus a "How it works" view. Its two fonts (Big Shoulders
+Display, Instrument Sans; SIL OFL) are served from `/fonts`, so the page loads nothing
+from third-party CDNs besides TMDB posters and YouTube embeds.
 
 ### Deploying (Render, free)
 
@@ -173,7 +184,15 @@ same region.
   that file present, trailers play inside the page and posters show without any TMDB
   call at request time. Collections join the franchise rules, and overviews can feed the
   content embedding. The fetch adds a few minutes to each build; without a key it is
-  skipped.
+  skipped. themoviedb.org is blocked on some Indian networks (notably Jio); sign up from
+  another network if the site won't load. Render's servers can reach it either way.
+- **Wikidata trailers (no key):** every build also runs `scripts.fetch_wikidata`, which
+  asks Wikidata for YouTube videos attached to films and matches them to MovieLens by
+  IMDb id. Most of those videos are full films, so it keeps only ones marked as trailers
+  (the "trailer" role, or a "trailer"/"teaser" title) and under 10 minutes. These play
+  inside the page for titles TMDB has no trailer for; the rest keep the YouTube search
+  link. Coverage is partial and skews to well-known films; CI reports it on every run.
+  Set `RECSYS_WIKIDATA_TRAILERS=false` to turn it off.
 
 ### Keeping it awake (optional)
 

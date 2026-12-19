@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from redis.asyncio import Redis
 
 from recsys.cache import Cache, MemoryCache, RedisCache
 from recsys.config import Settings
-from recsys.data.loader import load_links, load_tmdb
+from recsys.data.loader import load_links, load_tmdb, load_wikidata_trailers
 from recsys.events.processor import EventProcessor
 from recsys.events.queue import EventQueue, InProcessQueue, RedisStreamQueue
 from recsys.services.recommender import Recommender
@@ -28,6 +28,7 @@ class Container:
     service: RecommendationService
     trailers: TrailerService
     redis: Redis | None = None
+    overviews: dict[int, str] = field(default_factory=dict)  # TMDB plot summaries
 
     async def close(self) -> None:
         self.service.executor.shutdown(wait=False, cancel_futures=True)
@@ -73,6 +74,13 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
         if r.youtube_key or r.poster_path
     }
     trailers = TrailerService(
-        recommender.catalog, load_links(settings.links_path), settings.tmdb_api_key, prefetched=prefetched
+        recommender.catalog,
+        load_links(settings.links_path),
+        settings.tmdb_api_key,
+        prefetched=prefetched,
+        wikidata=load_wikidata_trailers(settings.wikidata_path) if settings.wikidata_trailers else {},
     )
-    return Container(settings, recommender, cache, profiles, queue, processor, service, trailers, redis)
+    overviews = {int(r.movieId): r.overview for r in tmdb.itertuples(index=False) if r.overview}
+    return Container(
+        settings, recommender, cache, profiles, queue, processor, service, trailers, redis, overviews
+    )

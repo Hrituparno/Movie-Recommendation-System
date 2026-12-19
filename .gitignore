@@ -17,3 +17,4 @@ data/links.csv
 artifacts/
 data/tags.csv
 data/tmdb.csv
+data/wikidata_trailers.csv

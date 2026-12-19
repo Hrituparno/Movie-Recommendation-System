@@ -4,7 +4,9 @@ trailers, and the demo web page at ``/``."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -32,23 +34,37 @@ from recsys.api.schemas import (
     GuestOut,
     HealthOut,
     LatencyInfo,
+    MoodOut,
     MovieDetailOut,
     MovieOut,
     PreferencesIn,
     PreferencesOut,
     RecommendationsOut,
     RecommendedItem,
+    SimilarItem,
+    StatsOut,
     TrailerOut,
     UserProfileOut,
 )
 from recsys.bootstrap import build_recommender
 from recsys.cache import VERSION_TTL_SECONDS, version_key
-from recsys.config import Settings
+from recsys.config import REPO_ROOT, Settings
 from recsys.container import Container, build_container
+from recsys.domain import ScoredItem
 from recsys.events.queue import InProcessQueue
+from recsys.services.discovery import MOODS, mood_mask, similar
 
 log = logging.getLogger(__name__)
 WEB_DIR = FsPath(__file__).resolve().parent.parent / "web"
+BASELINE_PATH = REPO_ROOT / "eval" / "baseline.json"
+MOOD_PULL_FACTOR = 5  # fetch this many times more items before a mood filter
+
+
+def _load_baseline() -> dict[str, object] | None:
+    try:
+        return json.loads(BASELINE_PATH.read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def create_app(
@@ -63,6 +79,8 @@ def create_app(
     factory = container_factory or default_factory
     guests = GuestTokens(settings.guest_secret)
     metrics = Metrics()
+    started = time.monotonic()
+    baseline = _load_baseline()
     limiters = {
         "read": RateLimiter(settings.rate_limit_reads_per_min),
         "write": RateLimiter(settings.rate_limit_writes_per_min),
@@ -158,8 +176,11 @@ def create_app(
         user_id: str = Path(..., pattern=ID_PATTERN),
         limit: int = Query(10, ge=1, le=100),
         genre: str | None = Query(None, max_length=40),
+        mood: str | None = Query(None, max_length=40, description="one of GET /v1/moods"),
     ) -> RecommendationsOut:
         c = ctr(request)
+        if mood is not None and mood not in MOODS:
+            raise HTTPException(422, f"unknown mood {mood!r}; valid: {sorted(MOODS)}")
         if genre is not None:
             canon = c.recommender.catalog.canonical_genre(genre)
             if canon is None:
@@ -168,7 +189,11 @@ def create_app(
                     f"unknown genre {genre!r}; valid: {c.recommender.catalog.genre_list}",
                 )
             genre = canon
-        served = await c.service.recommend(user_id, limit, genre)
+        pull = min(100, limit * MOOD_PULL_FACTOR) if mood else limit
+        served = await c.service.recommend(user_id, pull, genre)
+        served_items = served.items
+        if mood:
+            served_items = await mood_filter(c, user_id, served_items, mood, genre, limit)
         lat = served.latency
         metrics.inc("recsys_recommendations_total", "Recommendation responses", source=served.source.value)
         metrics.observe_latency(float(lat.get("total_ms", 0.0)))
@@ -182,7 +207,7 @@ def create_app(
                 metrics.inc(name, help_text)
         cat = c.recommender.catalog
         items = []
-        for it in served.items:
+        for it in served_items:
             m = cat.meta(it.movie_id)
             items.append(
                 RecommendedItem(
@@ -202,6 +227,7 @@ def create_app(
             user_id=user_id,
             source=served.source,
             genre=genre,
+            mood=mood,
             items=items,
             latency=LatencyInfo(**served.latency),
         )
@@ -279,6 +305,26 @@ def create_app(
         await c.cache.incr(version_key(user_id), ttl=VERSION_TTL_SECONDS)
         return PreferencesOut(user_id=user_id, genres=valid, ignored=ignored)
 
+    async def mood_filter(
+        c: Container, user_id: str, items: list[ScoredItem], mood: str, genre: str | None, limit: int
+    ) -> list[ScoredItem]:
+        """Keep items that fit the mood; top up from trending titles that fit it."""
+        cat = c.recommender.catalog
+        mask = mood_mask(cat, MOODS[mood])
+        kept = [it for it in items if it.movie_id in cat and mask[cat.index[it.movie_id]]][:limit]
+        if len(kept) < limit:
+            profile = await c.service.profile(user_id)
+            have = {it.movie_id for it in kept} | profile.seen | profile.skipped
+            norm = c.recommender.trending.normalised()
+            for m in c.recommender.trending.top(genre, have, 2000):
+                r = cat.index.get(m)
+                if r is None or not mask[r]:
+                    continue
+                kept.append(ScoredItem(movie_id=m, score=0.0, breakdown={"trending": float(norm[r])}))
+                if len(kept) >= limit:
+                    break
+        return kept
+
     def movie_out(c: Container, movie_id: int) -> MovieOut:
         m = c.recommender.catalog.meta(movie_id)
         return MovieOut(movie_id=m.movie_id, title=m.title, year=m.year, genres=list(m.genres))
@@ -286,6 +332,18 @@ def create_app(
     @app.get("/", include_in_schema=False)
     async def demo_page() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html", media_type="text/html")
+
+    fonts = {p.name: p for p in (WEB_DIR / "fonts").glob("*.woff2")}
+
+    @app.get("/fonts/{name}", include_in_schema=False)
+    async def font(name: str) -> FileResponse:
+        """Self-hosted web fonts (SIL OFL), so the page needs no third-party CDN."""
+        path = fonts.get(name)
+        if path is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such font")
+        return FileResponse(
+            path, media_type="font/woff2", headers={"Cache-Control": "public, max-age=31536000"}
+        )
 
     @app.get("/v1/genres", response_model=list[str])
     async def genres(request: Request) -> list[str]:
@@ -308,7 +366,81 @@ def create_app(
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"unknown movie_id {movie_id}")
         info = await asyncio.to_thread(c.trailers.get, movie_id)
         trailer = TrailerOut(**{k: v for k, v in info.as_dict().items() if k != "movie_id"})
-        return MovieDetailOut(**movie_out(c, movie_id).model_dump(), trailer=trailer)
+        return MovieDetailOut(
+            **movie_out(c, movie_id).model_dump(), trailer=trailer, overview=c.overviews.get(movie_id)
+        )
+
+    @app.get("/v1/movies/{movie_id}/similar", response_model=list[SimilarItem], dependencies=reads)
+    async def similar_movies(
+        request: Request,
+        movie_id: int = Path(..., ge=1),
+        limit: int = Query(12, ge=1, le=30),
+        user_id: str | None = Query(None, pattern=ID_PATTERN, description="hide titles this user rated"),
+    ) -> list[SimilarItem]:
+        """More like this: people who rated it also rated, blended with content."""
+        c = ctr(request)
+        if movie_id not in c.recommender.catalog:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"unknown movie_id {movie_id}")
+        rec = c.recommender
+        hide: set[int] = set()
+        if user_id:
+            p = await c.service.profile(user_id)
+            hide = p.seen | p.skipped
+        found = await asyncio.to_thread(similar, rec.catalog, rec.index, movie_id, limit, hide)
+        return [SimilarItem(**movie_out(c, m).model_dump(), score=s, reason=reason) for m, s, reason in found]
+
+    @app.get("/v1/moods", response_model=list[MoodOut])
+    async def moods() -> list[MoodOut]:
+        return [
+            MoodOut(key=m.key, label=m.label, blurb=m.blurb, genres=list(m.any_of), excludes=list(m.none_of))
+            for m in MOODS.values()
+        ]
+
+    @app.get("/v1/stats", response_model=StatsOut)
+    async def stats(request: Request) -> StatsOut:
+        """Numbers for the "How it works" page: model shape, offline eval, live traffic."""
+        c = ctr(request)
+        rec, s = c.recommender, c.settings
+        model = {
+            "data_source": rec.data_source,
+            "movies": len(rec.catalog),
+            "movies_with_ratings": int(len(rec.index.active_rows)),
+            "users": len(rec.index.base_profiles),
+            "candidate_pool": s.candidate_pool_size,
+            "neighbours_per_item": s.neighbours_per_item,
+            "als_factors": s.als_factors if rec.index.fold_in is not None else 0,
+            "sim_mix": {
+                "cooccurrence": s.sim_mix_cooccurrence,
+                "als": s.sim_mix_als,
+                "content": s.sim_mix_content,
+            },
+            "ranker_weights": {
+                "similarity": s.weights.similarity,
+                "recency": s.weights.recency,
+                "rating_confidence": s.weights.rating_confidence,
+                "genre_affinity": s.weights.genre_affinity,
+            },
+            "mmr_lambda": s.mmr_lambda,
+            "max_per_franchise": s.max_per_franchise,
+            "pipeline_budget_ms": s.pipeline_timeout_ms,
+            "trailers": c.trailers.mode,
+        }
+        sources = {k.split("=", 1)[-1]: v for k, v in metrics.counter("recsys_recommendations_total").items()}
+        events = {k: v for k, v in metrics.counter("recsys_events_total").items()}
+        mean = metrics.latency_mean()
+        live = {
+            "uptime_s": round(time.monotonic() - started, 1),
+            "requests": int(sum(sources.values())),
+            "by_source": sources,
+            "cache_hits": int(sum(metrics.counter("recsys_cache_hits_total").values())),
+            "latency_ms": {
+                "mean": round(mean, 1) if mean is not None else None,
+                "p50_at_most": metrics.latency_quantile(0.5),
+                "p95_at_most": metrics.latency_quantile(0.95),
+            },
+            "events": int(sum(events.values())),
+        }
+        return StatsOut(model=model, evaluation=baseline, live=live)
 
     @app.get("/v1/users/{user_id}/profile", response_model=UserProfileOut, dependencies=reads)
     async def user_profile(request: Request, user_id: str = Path(..., pattern=ID_PATTERN)) -> UserProfileOut:
@@ -341,7 +473,7 @@ def create_app(
             "movies": len(cat),
             "users_indexed": len(c.recommender.index.base_profiles),
             "data_source": c.recommender.data_source,
-            "trailers": "tmdb" if c.trailers.tmdb_enabled else "youtube_search",
+            "trailers": c.trailers.mode,
             "demo_mode": settings.demo_mode,
         }
         if c.redis is None:
