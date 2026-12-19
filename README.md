@@ -145,7 +145,18 @@ Visitors can:
   streams films.
 
 Extra endpoints behind the page: `GET /v1/movies/search?q=`, `GET /v1/movies/{id}` (with
-trailer info), `GET /v1/users/{id}/profile`, `GET /v1/genres`, `GET /v1/demo/users`.
+trailer info and plot overview), `GET /v1/movies/{id}/similar` ("More like this":
+co-occurrence blended with content similarity, at most two per series, optionally hiding
+what `user_id` already rated), `GET /v1/moods` and `?mood=` on recommendations (fixed genre
+recipes such as feel-good or mind-bending, applied as a filter after ranking),
+`GET /v1/stats` (model settings, offline eval and live traffic for the "How it works"
+page), `GET /v1/users/{id}/profile`, `GET /v1/genres`, `GET /v1/demo/users`.
+
+The page itself is one HTML file with a dark "picture house" theme and a light one, a
+movie page with the trailer, a "why this pick" breakdown (each ranking signal times its
+weight) and "More like this", plus a "How it works" view. Its two fonts (Big Shoulders
+Display, Instrument Sans; SIL OFL) are served from `/fonts`, so the page loads nothing
+from third-party CDNs besides TMDB posters and YouTube embeds.
 
 ### Deploying (Render, free)
 

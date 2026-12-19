@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from redis.asyncio import Redis
 
@@ -28,6 +28,7 @@ class Container:
     service: RecommendationService
     trailers: TrailerService
     redis: Redis | None = None
+    overviews: dict[int, str] = field(default_factory=dict)  # TMDB plot summaries
 
     async def close(self) -> None:
         self.service.executor.shutdown(wait=False, cancel_futures=True)
@@ -79,4 +80,7 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
         prefetched=prefetched,
         wikidata=load_wikidata_trailers(settings.wikidata_path) if settings.wikidata_trailers else {},
     )
-    return Container(settings, recommender, cache, profiles, queue, processor, service, trailers, redis)
+    overviews = {int(r.movieId): r.overview for r in tmdb.itertuples(index=False) if r.overview}
+    return Container(
+        settings, recommender, cache, profiles, queue, processor, service, trailers, redis, overviews
+    )

@@ -74,6 +74,7 @@ class RecommendationsOut(BaseModel):
     user_id: str
     source: Source
     genre: str | None
+    mood: str | None = None
     items: list[RecommendedItem]
     latency: LatencyInfo
 
@@ -103,6 +104,26 @@ class TrailerOut(BaseModel):
 
 class MovieDetailOut(MovieOut):
     trailer: TrailerOut
+    overview: str | None = None
+
+
+class SimilarItem(MovieOut):
+    score: float
+    reason: Literal["watched_together", "similar_content"]
+
+
+class MoodOut(BaseModel):
+    key: str
+    label: str
+    blurb: str
+    genres: list[str]
+    excludes: list[str]
+
+
+class StatsOut(BaseModel):
+    model: dict[str, object]
+    evaluation: dict[str, object] | None
+    live: dict[str, object]
 
 
 class UserProfileOut(BaseModel):

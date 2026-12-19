@@ -39,6 +39,31 @@ class Metrics:
             self._hist_sum += ms
             self._hist_n += 1
 
+    def counter(self, name: str) -> dict[str, float]:
+        """{label-string: value} for one counter, e.g. {"source=personalized": 3}."""
+        with self._lock:
+            return {
+                ",".join(f"{k}={v}" for k, v in labels): value
+                for (n, labels), value in self._counters.items()
+                if n == name
+            }
+
+    def latency_quantile(self, q: float) -> float | None:
+        """Upper bucket bound holding the q-quantile (None before any request)."""
+        with self._lock:
+            if self._hist_n == 0:
+                return None
+            target, cumulative = q * self._hist_n, 0
+            for bound, count in zip(LATENCY_BUCKETS_MS, self._hist_counts, strict=False):
+                cumulative += count
+                if cumulative >= target:
+                    return float(bound)
+            return float("inf")
+
+    def latency_mean(self) -> float | None:
+        with self._lock:
+            return self._hist_sum / self._hist_n if self._hist_n else None
+
     def render(self, gauges: dict[str, tuple[str, float]] | None = None) -> str:
         lines: list[str] = []
         with self._lock:
