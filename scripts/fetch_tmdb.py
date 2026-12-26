@@ -8,7 +8,7 @@ uses overviews as content features, and treats collections as franchises.
 Needs ``RECSYS_TMDB_API_KEY`` (a v3 key or a v4 read token). Without it the
 script does nothing, so deploys work before a key is added.
 
-    python -m scripts.fetch_tmdb [--workers 8] [--limit N]
+    python -m scripts.fetch_tmdb [--workers 16] [--limit N]
 """
 
 from __future__ import annotations
@@ -69,11 +69,13 @@ def to_row(movie_id: int, data: dict) -> dict:
         "collection_id": coll.get("id", ""),
         "overview": " ".join((data.get("overview") or "").split()),
         "poster_path": data.get("poster_path") or "",
-        "youtube_key": TrailerService._pick_trailer(videos) or "",
+        # several trailers, best first, separated by spaces: the page falls back
+        # to the next one when YouTube has removed or blocked a video
+        "youtube_key": " ".join(TrailerService._pick_trailers(videos)),
     }
 
 
-def run(settings: Settings, workers: int = 8, limit: int = 0, fetch=fetch_one) -> int:  # noqa: ANN001
+def run(settings: Settings, workers: int = 16, limit: int = 0, fetch=fetch_one) -> int:  # noqa: ANN001
     key = settings.tmdb_api_key.strip()
     if not key:
         log.info("RECSYS_TMDB_API_KEY not set; skipping TMDB metadata")
@@ -118,7 +120,7 @@ def run(settings: Settings, workers: int = 8, limit: int = 0, fetch=fetch_one) -
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0, help="only the first N titles (testing)")
     args = ap.parse_args(argv)
     run(Settings.from_env(), args.workers, args.limit)

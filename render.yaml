@@ -27,9 +27,10 @@ services:
           type: keyvalue
           name: movie-recsys-kv
           property: connectionString
-      # the free plan has a fraction of a CPU; 50 ms would send most requests to fallback
+      # the free plan has a fraction of a CPU: a personal list takes ~250-400 ms
+      # there, so 400 sent busy moments to the fallback list; 800 leaves headroom
       - key: RECSYS_PIPELINE_TIMEOUT_MS
-        value: "400"
+        value: "800"
       # Optional: TMDB key for embedded trailers + posters. Set it in the dashboard.
       - key: RECSYS_TMDB_API_KEY
         sync: false

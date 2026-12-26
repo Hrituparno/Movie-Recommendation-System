@@ -494,6 +494,7 @@ function hydratePosters(root) {
     const url = d?.trailer?.poster_url; if (!url) return;
     const img = new Image(); img.alt = ""; img.loading = "lazy"; img.decoding = "async"; img.src = url;
     img.onload = () => box.classList.add("has-img");
+    img.onerror = () => img.remove();  // keep the coloured title tile
     box.prepend(img);
   });
 }
@@ -627,6 +628,7 @@ async function renderHero(it, source) {
   if (heroId !== it.movie_id || !d?.trailer?.poster_url) return;
   const img = new Image(); img.alt = ""; img.src = bigPoster(d.trailer.poster_url);
   img.onload = () => { $("#heroPoster").classList.add("has-img"); };
+  img.onerror = () => img.remove();
   $("#heroPoster").prepend(img);
   $("#heroBackdrop").style.backgroundImage = `url("${d.trailer.poster_url}")`;
 }
@@ -734,9 +736,7 @@ async function openSheet(id) {
   $("#sheetMedia").innerHTML = t.youtube_id
     ? `<div class="backdrop" ${bg}></div><div class="center"><button class="play" type="button" id="playBtn" aria-label="Play the trailer for ${esc(fullTitle(d.title))}">${ICON.play}</button></div>`
     : `<div class="backdrop" ${bg}></div><div class="center"><div style="display:grid;gap:12px;justify-items:center;padding:16px"><p>This trailer plays on YouTube</p><a class="btn primary" href="${esc(t.youtube_search_url)}" target="_blank" rel="noopener">${ICON.play}Watch on YouTube</a></div></div>`;
-  $("#playBtn")?.addEventListener("click", () => {
-    $("#sheetMedia").innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(t.youtube_id)}?autoplay=1&rel=0" title="${esc(fullTitle(d.title))} trailer" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>`;
-  });
+  $("#playBtn")?.addEventListener("click", () => playTrailer(id, [t.youtube_id, ...(t.alternates || [])], d.title, t.youtube_search_url));
   $("#sheetRate").innerHTML = isReadOnly()
     ? `<p class="muted" style="margin:0">You're browsing a read-only profile. Go back to your picks to rate this.</p>`
     : `<span class="label">Seen it? Rate it</span>
@@ -745,6 +745,60 @@ async function openSheet(id) {
   $("#sheetWhy").innerHTML = why;
   loadSimilar(id);
 }
+// ------------------------------------------------------------------ trailer player
+// YouTube videos get removed or blocked from embedding over time. The IFrame
+// API reports that as an error, so try the film's next trailer, and when none
+// will play, offer YouTube itself instead of YouTube's "Video unavailable".
+let ytApi = null;
+function loadYouTubeApi() {
+  if (!ytApi) {
+    ytApi = new Promise((resolve, reject) => {
+      if (window.YT?.Player) return resolve(window.YT);
+      const prev = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => { prev?.(); resolve(window.YT); };
+      const s = document.createElement("script");
+      s.src = "https://www.youtube.com/iframe_api"; s.async = true;
+      s.onerror = () => { ytApi = null; reject(new Error("YouTube API blocked")); };
+      document.head.appendChild(s);
+      setTimeout(() => { if (!window.YT?.Player) ytApi = null; reject(new Error("YouTube API timeout")); }, 8000);
+    });
+  }
+  return ytApi;
+}
+function trailerFallback(title, searchUrl) {
+  $("#sheetMedia").innerHTML = `<div class="backdrop"></div><div class="center"><div style="display:grid;gap:12px;justify-items:center;padding:16px;text-align:center">
+    <p>This trailer can't play here. YouTube may have removed it or blocked it in your region.</p>
+    <a class="btn primary" href="${esc(searchUrl)}" target="_blank" rel="noopener">${ICON.play}Find it on YouTube</a></div></div>`;
+}
+async function playTrailer(movieId, ids, title, searchUrl) {
+  ids = ids.filter(Boolean);
+  const label = `${fullTitle(title)} trailer`;
+  $("#sheetMedia").innerHTML = `<div id="ytPlayer" title="${esc(label)}"></div>`;
+  let YT;
+  try { YT = await loadYouTubeApi(); }
+  catch {  // API script blocked: plain embed of the best trailer
+    if (sheetFor !== movieId) return;
+    $("#sheetMedia").innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(ids[0])}?autoplay=1&rel=0&playsinline=1" title="${esc(label)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>`;
+    return;
+  }
+  if (sheetFor !== movieId || !$("#ytPlayer")) return;
+  let i = 0;
+  const player = new YT.Player("ytPlayer", {
+    host: "https://www.youtube-nocookie.com",
+    videoId: ids[0],
+    playerVars: { autoplay: 1, rel: 0, playsinline: 1 },
+    events: {
+      onReady: (e) => { e.target.getIframe().title = label; },
+      onError: () => {  // 2/5/100/101/150: bad id, removed, or not embeddable here
+        i += 1;
+        if (sheetFor !== movieId) return;
+        if (i < ids.length) player.loadVideoById(ids[i]);
+        else { try { player.destroy(); } catch {} trailerFallback(title, searchUrl); }
+      },
+    },
+  });
+}
+
 async function loadSimilar(id) {
   $("#sheetMore").innerHTML = Array.from({ length: 5 }, () => `<div class="skel"></div>`).join("");
   let sim = [];

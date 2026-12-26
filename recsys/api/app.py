@@ -26,6 +26,8 @@ from recsys.api.guards import (
     shared_secret,
 )
 from recsys.api.metrics import Metrics
+from recsys.api.posters import PosterProxy, PosterUnavailable
+from recsys.api.posters import valid as valid_poster
 from recsys.api.schemas import (
     ID_PATTERN,
     BecauseOut,
@@ -58,6 +60,27 @@ log = logging.getLogger(__name__)
 WEB_DIR = FsPath(__file__).resolve().parent.parent / "web"
 BASELINE_PATH = REPO_ROOT / "eval" / "baseline.json"
 MOOD_PULL_FACTOR = 5  # fetch this many times more items before a mood filter
+FAVICON = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" '
+    'fill="#8C1D3A"/><g fill="#FFC24B"><circle cx="8" cy="8" r="2"/><circle cx="16" cy="8" r="2"/>'
+    '<circle cx="24" cy="8" r="2"/><circle cx="8" cy="24" r="2"/><circle cx="16" cy="24" r="2"/>'
+    '<circle cx="24" cy="24" r="2"/></g></svg>'
+)
+
+
+def _warm_up(c: Container) -> None:
+    """Run the pipeline once before serving, so the first visitor after a cold
+    start doesn't pay for lazy imports, BLAS start-up and cold CPU caches (that
+    first request used to overrun the time budget and get the fallback list)."""
+    rec = c.recommender
+    profiles = rec.index.base_profiles
+    if profiles:
+        rec.recommend(next(iter(profiles.values())), 16)
+        first = next(iter(rec.catalog.movie_ids.tolist()), None)
+        if first is not None:
+            similar(rec.catalog, rec.index, int(first), 12)
+    for mood in MOODS.values():
+        mood_mask(rec.catalog, mood)
 
 
 def _load_baseline() -> dict[str, object] | None:
@@ -137,6 +160,11 @@ def create_app(
             await c.service.warm_trending()
         except Exception:
             log.exception("could not warm trending cache (redis down?)")
+        try:
+            await asyncio.to_thread(_warm_up, c)
+        except Exception:
+            log.exception("pipeline warm-up failed; first request will be slower")
+        app.state.posters = PosterProxy()
         stop = asyncio.Event()
         task = None
         if isinstance(c.queue, InProcessQueue) or settings.embedded_worker:
@@ -329,9 +357,32 @@ def create_app(
         m = c.recommender.catalog.meta(movie_id)
         return MovieOut(movie_id=m.movie_id, title=m.title, year=m.year, genres=list(m.genres))
 
-    @app.get("/", include_in_schema=False)
+    # HEAD too: uptime monitors and link-preview bots check a page with HEAD
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     async def demo_page() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html", media_type="text/html")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(
+            FAVICON, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=604800"}
+        )
+
+    @app.get("/img/{size}/{name}", include_in_schema=False)
+    async def poster(request: Request, size: str, name: str) -> Response:
+        """A TMDB poster served from this domain (see recsys.api.posters)."""
+        if not valid_poster(size, name):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such poster")
+        try:
+            got = await request.app.state.posters.get(size, name)
+        except PosterUnavailable:
+            return Response(status_code=502, headers={"Cache-Control": "no-store"})
+        if got is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "no such poster")
+        body, ctype = got
+        return Response(
+            body, media_type=ctype, headers={"Cache-Control": "public, max-age=2592000, immutable"}
+        )
 
     fonts = {p.name: p for p in (WEB_DIR / "fonts").glob("*.woff2")}
 
@@ -464,7 +515,7 @@ def create_app(
         ranked = sorted(profiles.values(), key=lambda p: (-min(len(p.recent_positive), 30), p.user_id))
         return [p.user_id for p in ranked[: limit * 5 : 5]]
 
-    @app.get("/v1/health", response_model=HealthOut)
+    @app.api_route("/v1/health", methods=["GET", "HEAD"], response_model=HealthOut)
     async def health(request: Request, response: Response) -> HealthOut:
         c = ctr(request)
         cat = c.recommender.catalog

@@ -100,6 +100,7 @@ class TrailerOut(BaseModel):
     tmdb_url: str | None
     poster_url: str | None
     source: Literal["tmdb", "wikidata", "search"]
+    alternates: list[str] = []
 
 
 class MovieDetailOut(MovieOut):

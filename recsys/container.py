@@ -79,6 +79,7 @@ def build_container(settings: Settings, recommender: Recommender, redis: Redis |
         settings.tmdb_api_key,
         prefetched=prefetched,
         wikidata=load_wikidata_trailers(settings.wikidata_path) if settings.wikidata_trailers else {},
+        proxy_posters=settings.proxy_posters,
     )
     overviews = {int(r.movieId): r.overview for r in tmdb.itertuples(index=False) if r.overview}
     return Container(

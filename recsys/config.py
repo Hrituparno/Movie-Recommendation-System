@@ -54,6 +54,9 @@ class Settings:
     # Keyless trailers from Wikidata (scripts.fetch_wikidata), used for titles
     # TMDB gives no trailer for; only videos marked as trailers are kept.
     wikidata_trailers: bool = True
+    # Serve TMDB posters through /img on this app (image.tmdb.org is blocked on
+    # some networks, notably Jio in India); false links to image.tmdb.org directly.
+    proxy_posters: bool = True
     wikidata_path: Path = REPO_ROOT / "data" / "wikidata_trailers.csv"
     synthetic_users: int = 2000
     synthetic_seed: int = 42
