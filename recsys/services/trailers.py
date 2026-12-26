@@ -11,6 +11,12 @@ Order of preference for a movie's trailer:
 TMDB ids come from MovieLens ``links.csv``; titles without one are resolved
 with TMDB's search endpoint (title + year). Results are cached in memory.
 Only official trailers are linked: the service never hosts or streams films.
+
+Up to ``MAX_TRAILERS`` videos are kept per title (best first) and returned as
+``youtube_id`` + ``alternates``: YouTube videos get removed or blocked from
+embedding over time, and the demo page moves to the next one when a video
+won't play. Posters are served through this app's ``/img`` route by default,
+because image.tmdb.org is blocked on some networks (notably Jio in India).
 """
 
 from __future__ import annotations
@@ -21,7 +27,7 @@ import threading
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 from recsys.data.loader import display_title
 from recsys.store.catalog import Catalog
@@ -30,6 +36,8 @@ log = logging.getLogger(__name__)
 
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMG = "https://image.tmdb.org/t/p/w342"
+PROXY_IMG = "/img/w342"  # same image, fetched by this app (see /img in api.app)
+MAX_TRAILERS = 4
 
 
 @dataclass
@@ -41,6 +49,7 @@ class TrailerInfo:
     tmdb_url: str | None
     poster_url: str | None
     source: str  # "tmdb" | "wikidata" | "search"
+    alternates: list[str] = field(default_factory=list)  # more trailers, best first
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -56,6 +65,7 @@ class TrailerService:
         cache_size: int = 5000,
         prefetched: dict[int, tuple[str, str]] | None = None,
         wikidata: dict[int, str] | None = None,
+        proxy_posters: bool = True,
     ):
         self.catalog = catalog
         self.links = links
@@ -68,6 +78,7 @@ class TrailerService:
         self.prefetched = prefetched or {}
         # {movieId: youtube_id} from data/wikidata_trailers.csv, built at deploy
         self.wikidata = wikidata or {}
+        self.img_base = PROXY_IMG if proxy_posters else TMDB_IMG
 
     @property
     def tmdb_enabled(self) -> bool:
@@ -100,9 +111,17 @@ class TrailerService:
 
     @staticmethod
     def _pick_trailer(videos: list[dict]) -> str | None:
-        yt = [v for v in videos if v.get("site") == "YouTube" and v.get("key")]
-        if not yt:
-            return None
+        keys = TrailerService._pick_trailers(videos, 1)
+        return keys[0] if keys else None
+
+    @staticmethod
+    def _pick_trailers(videos: list[dict], n: int = MAX_TRAILERS) -> list[str]:
+        """YouTube trailer/teaser keys, best first: official, English, trailers before teasers."""
+        yt = [
+            v
+            for v in videos
+            if v.get("site") == "YouTube" and v.get("key") and v.get("type") in ("Trailer", "Teaser", "Clip")
+        ]
 
         def rank(v: dict) -> tuple[int, int, int]:
             return (
@@ -111,7 +130,11 @@ class TrailerService:
                 0 if v.get("iso_639_1") in (None, "en") else 1,
             )
 
-        return sorted(yt, key=rank)[0]["key"]
+        out: list[str] = []
+        for v in sorted(yt, key=rank):
+            if v["key"] not in out:
+                out.append(v["key"])
+        return out[:n]
 
     # ------------------------------------------------------------------ api
     def search_url(self, movie_id: int) -> str:
@@ -134,11 +157,12 @@ class TrailerService:
     def _lookup(self, movie_id: int) -> TrailerInfo:
         imdb_id, tmdb_id = self.links.get(movie_id, (None, None))
         imdb_url = f"https://www.imdb.com/title/tt{imdb_id:07d}/" if imdb_id else None
-        youtube_id = poster = None
+        poster = None
+        keys: list[str] = []
         pre = self.prefetched.get(movie_id)
         if pre is not None:  # fetched at build time: no request needed now
-            youtube_id = pre[0] or None
-            poster = TMDB_IMG + pre[1] if pre[1] else None
+            keys = pre[0].split()  # one key, or several separated by spaces
+            poster = self.img_base + pre[1] if pre[1] else None
         elif self.key:
             if tmdb_id is None:
                 m = self.catalog.meta(movie_id)
@@ -151,12 +175,17 @@ class TrailerService:
             if tmdb_id is not None:
                 details = self._tmdb(f"/movie/{tmdb_id}", append_to_response="videos")
                 if details:
-                    youtube_id = self._pick_trailer((details.get("videos") or {}).get("results", []))
+                    keys = self._pick_trailers((details.get("videos") or {}).get("results", []))
                     if details.get("poster_path"):
-                        poster = TMDB_IMG + details["poster_path"]
-        source = "tmdb" if youtube_id else "search"
-        if youtube_id is None and movie_id in self.wikidata:
-            youtube_id, source = self.wikidata[movie_id], "wikidata"
+                        poster = self.img_base + details["poster_path"]
+        source = "tmdb" if keys else "search"
+        wiki = self.wikidata.get(movie_id)
+        if wiki and wiki not in keys:
+            if not keys:
+                source = "wikidata"
+            keys.append(wiki)  # a last fallback when TMDB's trailers won't play
+        keys = keys[: MAX_TRAILERS + 1]
+        youtube_id = keys[0] if keys else None
         return TrailerInfo(
             movie_id=movie_id,
             youtube_id=youtube_id,
@@ -165,4 +194,5 @@ class TrailerService:
             tmdb_url=f"https://www.themoviedb.org/movie/{tmdb_id}" if tmdb_id else None,
             poster_url=poster,
             source=source,
+            alternates=keys[1:],
         )

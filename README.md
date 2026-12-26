@@ -186,6 +186,14 @@ same region.
   content embedding. The fetch adds a few minutes to each build; without a key it is
   skipped. themoviedb.org is blocked on some Indian networks (notably Jio); sign up from
   another network if the site won't load. Render's servers can reach it either way.
+- **Posters on every network:** posters are served from this app's own `/img/...`
+  route, which fetches each one from TMDB once and caches it (browsers then keep it for
+  30 days). image.tmdb.org is blocked on some networks, notably Jio in India, so linking
+  to it directly broke posters there. `RECSYS_PROXY_POSTERS=false` links directly.
+- **Trailers that won't play:** YouTube removes videos or blocks them from embedding
+  over time. The build keeps up to four trailers per film (best first) and the page
+  uses YouTube's player API to move to the next one when a video errors; when none
+  play, it offers YouTube search instead of "Video unavailable".
 - **Wikidata trailers (no key):** every build also runs `scripts.fetch_wikidata`, which
   asks Wikidata for YouTube videos attached to films and matches them to MovieLens by
   IMDb id. Most of those videos are full films, so it keeps only ones marked as trailers

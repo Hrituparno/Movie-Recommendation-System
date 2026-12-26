@@ -110,7 +110,8 @@ SECURITY_HEADERS = {
 # The demo page only: inline script/style (single-file page), YouTube embeds and
 # TMDB posters. /docs keeps its own CDN assets, so it gets no CSP.
 PAGE_CSP = (
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: https://image.tmdb.org; frame-src https://www.youtube-nocookie.com; "
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.youtube.com; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: https://image.tmdb.org; "
+    "frame-src https://www.youtube-nocookie.com https://www.youtube.com; "
     "connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
 )
