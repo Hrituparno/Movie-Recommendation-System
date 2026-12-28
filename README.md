@@ -412,7 +412,7 @@ three hard rules:
 ## Tests
 
 ```bash
-pytest -q          # 94 tests, ~65 s
+pytest -q          # 114 tests, ~65 s
 ruff check .
 ```
 
